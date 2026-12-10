@@ -47,6 +47,44 @@ extern u32 nx2_told_mb, nx2_told_from;
 extern u32 nx2_told_learn;  // game.cfg's memory_learn=on: what a start that stood still learned is used (off by default)
 extern u32 nx2_shown;  // pictures the game has shown (nvnwatch.c)
 void nx2_told_ran_short(u32 rc);  // a mapping refused for lack of memory (svc.c)
+void nx2_mem_census(const char *when);
+void nx2_heaps_watch(void);               // heaps.c: the game's own heaps, measured as it runs (<folder>/heaps.txt)
+void nx2_heaps_said(const char *when);    // ... and the table as it stands, in the log
+void nx2_heaps_end(const char *when);     // ... and once more as the game ends: said, and written by the thread that measures
+// fit.c: a table of heaps that fits, from what heaps.c measured; kept for the next start, which puts it in place (or takes one back)
+typedef struct {
+    u64 at, parent, size, hole, fresh;  // (hole: its largest free block at the least; fresh: the longest never-written run in its free blocks at the least)
+    u32 exp, looks, checks, gone, seen;
+    const char *name;
+} Nx2FitHeap;
+int nx2_fit_table(const u8 *byml, u64 size, u8 *out, const Nx2FitHeap *m, u32 n, u32 torn, u32 looks, u32 told, s64 take, u32 *told_new, u32 *there,
+                  u32 *taken, char *said, u32 said_room);
+u32 nx2_fit_packed(const u8 *d, u32 size, u8 *out);
+void nx2_fit_start(const char *folder, int off);
+void nx2_fit_table_is(const u8 *byml, u64 size, const u8 *raw, u64 raw_size, int loose, const char *name);
+int nx2_fit_table_known(char *name, u32 room, u32 *size, u64 *sum);
+void nx2_fit_propose(const Nx2FitHeap *m, u32 n, u32 torn, u32 looks, u32 seconds, u64 mapped, u32 apart, u32 told, u32 told_from, int last);
+void nx2_fit_looked(u32 looks);
+void nx2_fit_died(u32 looks, int ran_short);
+const char *nx2_patch_folder(void);
+void nx2_notice(const char *fmt, ...);  // a paragraph for the one who starts the game: <folder>/notice.txt, shown by the menu (printf's own format)
+void nx2_fit_ran(u32 seconds);          // a table on trial, in a game whose heaps heaps.c can't read: it has run so long with it
+// (changes to a game's code made here by rule, before its patch files are applied: `text` is the size of its code)
+void nx2_own_patches(const char *module, const u8 *img, u64 image_size, u64 text, const char *build);  // (fit.c: the folder of changes to the game's code to take at this start; they may be on trial)
+void nx2_patch_looked(u32 seconds);
+void nx2_patch_died(u32 seconds, int ran_short);
+u64 nx2_game_mapped(void);  // (svc.c: bytes the game has mapped beside its heap)
+void nx2_heaps_short(u64 mapped);  // (heaps.c: the game's first refused mapping, and what it had mapped beside its heap then)
+void nx2_allocs_watch(u64 vtable);  // allocs.c: who takes the memory of the game's heaps (<folder>/allocs, <folder>/allocs.txt)
+void nx2_allocs_noted(u64 heap, u64 size, s32 align, u64 r, u64 most, u64 back, u64 frame);
+void nx2_allocs_checked(u64 (*zeros)(u64 from, u64 to));
+void nx2_allocs_written(void);
+u32 nx2_mem_callers(u64 back, u64 frame, u64 *out, u32 most);  // census.c: the game's own callers, past its SDK's
+void nx2_mem_callers_text(const u64 *from, u32 n, char *line, u32 room);
+void nx2_nvn_textures_said(void);          // nvnwatch.c: the game's large textures, by size
+void nx2_mem_big_mapped(u64 at, u64 size, u64 back, u64 frame);  // a mapping of the game's, kept with its callers if large (census.c)
+void nx2_mem_touched(const char *when);  // how much of the game's memory was ever written to, by 256 MB window (census.c)  // where the process's memory is, by kind, in the log (census.c)
+void nx2_host_code_dump(void);  // census.c: the unnamed code of the process, written to the card once
 extern u32 nx2_game_mb, nx2_game_room_mb, nx2_game_apart_mb, nx2_game_fixed_mb, nx2_game_auto_heaps, nx2_game_remote_mb, nx2_game_sysres_kb, nx2_game_stack_bytes;
 extern s64 nx2_game_save_data_size, nx2_game_save_journal_size;
 extern int nx2_game_startup_user_account;  // control.nacp StartupUserAccount (-1: unknown/none found, 0: None, 1+: Required)
@@ -58,6 +96,17 @@ extern u8 *nx2_big_at;                    // the stretch of the program's memory
 extern u64 nx2_big_size;
 void *nx2_big_alloc(u64 size, int low);   // whole pages of it (low: from its bottom, for what stays); null when there is none
 void nx2_big_free(void *piece);
+void *nx2_big_alloc_heap(u64 size, int low);  // of the heap's stretch alone: what the loader service maps code from, what a stack is mapped from
+void nx2_big_spare(u64 at, u64 size);         // a stretch of the process's own spare code pages joins the large pieces' memory (spare.c)
+// spare.c: the pages of the process's own code that nothing uses (a Switch title's on a Switch 2), handed over by kaiHEN's loader service
+void nx2_spare_claim(void);              // at the start, before the game is opened
+int nx2_spare_code_want(u64 bytes);      // 1: a module of that size (image, bss, thunks) can be put in place there
+void nx2_spare_settle(void);             // once the game is opened: what the modules won't take joins the large pieces' memory
+void nx2_spare_tried(void);              // the modules are in place, or the game isn't started: the try is over (its file is taken off the card)
+int nx2_spare_has(const void *p);
+int nx2_spare_placed(u64 at);            // whether an address is in a module that was put in place there
+// a module's image (header page and thunks, code, read-only data, data) put in place, its bss after it: 0 and where, or -1
+int nx2_spare_place(const u8 *image, u64 image_size, u64 ro_at, u64 data_at, u64 bss_size, u64 *at);
 u64 nx2_game_room_end(void);              // how far that stretch has to reach for the game that was opened (0: as far as it does)
 void nx2_game_room_trimmed(u64 end);      // ... and that it ends there now: what was past it is the game's
 int nx2_merge_plan(const char *wish);     // merge.c: the modules that needn't be whole made into one image, when the game needs the room
@@ -200,6 +249,33 @@ extern int nx2_ipclog;   // every message to a service is logged, with no budget
 extern int nx2_onecore;  // the game's threads stay on the system's default core (<folder>/onecore)
 void nx2_log_flush(void);  // to the card now (the port's own threads only: it uses the C library)
 void nx2_exit(void) __attribute__((noreturn));  // the log written out, then the process ends
+
+// lazy.c: lazy memory (game.cfg's lazy=on): the game's heap mapped a chunk at a time, as it is touched. The state is read by
+// lazy_entry.s by its symbol: its first fields' offsets are fixed.
+typedef struct {
+    u32 on, shift;  // 0x00, 0x04: in use; log2 of a chunk's size
+    u64 base;       // 0x08: the heap's start
+    u64 limit;      // 0x10: the heap's size as the game has set it (SetHeapSize)
+    u64 cap;        // the range kept for the heap
+    u64 *bitmap;    // a bit for each chunk: mapped
+    u64 chunks, faults, pre, repeats, oom_waits;
+    u64 fail_addr;
+    u32 fail_rc, fail_count;
+    u64 rep_far;    // (the fault's path alone: one thread at a time is in it)
+    u32 rep_run, gave_up;
+} Nx2Lazy;
+_Static_assert(offsetof(Nx2Lazy, on) == 0x00 && offsetof(Nx2Lazy, base) == 0x08 && offsetof(Nx2Lazy, limit) == 0x10, "lazy_entry.s");
+extern Nx2Lazy nx2_lazy;
+extern int nx2_lazy_want;
+extern u32 nx2_lazy_chunk_kib;
+int nx2_lazy_start(u64 most);                  // 1: on (its self-test passed)
+u32 nx2_lazy_commit(u64 addr, u64 size);       // what of it is the heap's, mapped now (any thread)
+void nx2_lazy_svc(u32 n, const u64 *regs);     // what a system call hands the kernel, mapped (svc.c)
+int nx2_lazy_heap(u64 size, u32 *rc, u64 *at);  // SetHeapSize answered (svc.c): 1 if it was
+int nx2_lazy_info(u32 type, u64 *out);         // GetInfo answered (svc.c): 1 if it was
+u64 nx2_lazy_mapped(void);                     // bytes of the heap mapped
+void nx2_lazy_status(const char *when);        // a line of the log of how it goes
+// (and nx2_lazy_meminfo(MemoryInfo *, u64), QueryMemory's answer made to agree: declared where MemoryInfo is known, svc.c)
 
 // nvnwatch.c, netwatch.c: the watched calls of a game's own graphics driver, each one's beginning and end
 enum { NX2_NVN_RING = 65536 };

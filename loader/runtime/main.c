@@ -101,8 +101,9 @@ void __libnx_initheap(void) {
         // folder's files; the other half is the game's now, which a game that maps memory as it runs was short of)
 #ifdef NX2_LOADER
         // (In loader mode, large module images, module BSS, RomFS tables and unpacked files all live in nx2_big_at;
-        // 64 MB for mimalloc leaves ~25-35 MB spare for libounce/stdio while returning 64 MB vs upstream 128 MB to the kernel pool.)
-        u64 host = 64ull << 20;
+        // 48 MB for mimalloc leaves ~9-19 MB spare for libounce/stdio while returning 80 MB vs upstream 128 MB to the kernel pool.
+        // Reduced from 64 to reclaim 16 MB for MapPhysicalMemory on constrained Switch 1 hosts.)
+        u64 host = 48ull << 20;
 #else
         u64 host = 128ull << 20;
 #endif
@@ -191,7 +192,7 @@ void __libnx_initheap(void) {
 #ifdef NX2_LOADER
     // (The game loader's room is not the allocator's to give: a game's modules and its unpacked files are large pieces, which
     // the library's allocator serves badly. The top of the host's part, as much as the room is, is game.c's own to give out.)
-    if (loader_room && size >= loader_room + (64ull << 20)) {
+    if (loader_room && size >= loader_room + (48ull << 20)) {
         nx2_big_size = loader_room & ~0xFFFull;
         nx2_big_at = (u8 *)(((u64)addr + size - nx2_big_size) & ~0xFFFull);
         size = (u64)(nx2_big_at - addr);
@@ -204,6 +205,9 @@ void __libnx_initheap(void) {
 // the heap as it was, so the part given back to the kernel is asked for again. If it can't be had, the process is ended here: a
 // program started on a heap with its top missing would end worse.
 static void heap_back(void) {
+#ifdef NX2_LOADER
+    nx2_spare_tried();  // (the program ends in the usual way: spare.c's file is not left on the card)
+#endif
     if (!heap_given) return;
     void *at = NULL;
     const Result rc = svcSetHeapSize(&at, heap_was);
@@ -241,7 +245,12 @@ int main(int argc, char **argv) {
         }
     }
     const char *which = argc >= 2 ? argv[1] : named[0] ? named : NULL;
+    // (the process's own code pages that nothing uses, some 508 MB over a Switch title: the loader's memory for large pieces,
+    // before the game's modules and tables are read into it; spare.c)
+    nx2_spare_claim();
     const int opened = which ? nx2_game_open(which) : -2;
+    if (!opened) nx2_spare_settle();
+    else nx2_spare_tried();
     // If the game's main.npdm requests a larger main thread stack than the loader's (e.g. 2 MB vs hbloader's ~1 MB),
     // reserve backing pages before trimming the loader's room so we can map a full StackRegion stack right before nx2_start.
     u8 *main_stack_src = NULL;
@@ -254,7 +263,7 @@ int main(int argc, char **argv) {
         if (R_SUCCEEDED(svcQueryMemory(&omi, &opi, cur_sp))) host_stack_size = omi.size;
         const u64 need = ((u64)nx2_game_stack_bytes + 0x10000ull + 0xFFFull) & ~0xFFFull;  // +64 KB headroom for SVC/log frames
         if (host_stack_size && need > host_stack_size) {
-            main_stack_src = (u8 *)nx2_big_alloc(need, 1);
+            main_stack_src = (u8 *)nx2_big_alloc_heap(need, 1);  // (a stack is mapped from the heap's memory)
             if (main_stack_src) main_stack_size = need;
         }
     }
@@ -297,6 +306,7 @@ int main(int argc, char **argv) {
             "Switch",
 #endif
             (u64)HOSVER_MAJOR(hos), (u64)HOSVER_MINOR(hos), (u64)HOSVER_MICRO(hos), (u64)appletGetAppletType(), total >> 20, used >> 20);
+    nx2_mem_census("at the start");
 #ifdef NX2_LOADER
     // (The loader's games are Switch 2 games. Started over a Switch game, the program has that game's share of the memory, some
     // 6900 MB where a Switch 2 game's is some 9100: a game that takes all it is told of then has nothing left to map and ends with
@@ -344,6 +354,23 @@ int main(int argc, char **argv) {
             u64 most = (u64)NX2_GAME_MB << 20;
             if (heap_given + apart < most + slack) most = heap_given + apart > slack ? (heap_given + apart - slack) & ~0x1FFFFFull : 0;
 #ifdef NX2_LOADER
+            // On a constrained host (a Switch 1 title, ~6900 MB in place of ~9100), a game whose table of
+            // heaps keeps a large stretch of address space apart from its heap needs physical memory left
+            // over after SetHeapSize for MapPhysicalMemory into that apart space. 768 MB of slack in place
+            // of the game's own leaves room for the game's apart mappings at its start: without it the heap
+            // takes nearly all there is and the first large mapping is refused.
+            // (OoT, title 0400486024dec000: apart 2802 MB, needs ~516 MB of physical mappings.)
+            if (apart >= (1024ull << 20) && total < (8000ull << 20)) {
+                const u64 phy_slack = 768ull << 20;
+                const u64 capped = heap_given + apart > phy_slack ? (heap_given + apart - phy_slack) & ~0x1FFFFFull : 0;
+                if (capped < most) {
+                    nx2_log("[nx2] constrained host (%u MB total): the game is told of %u MB instead of %u, to leave room for physical mappings into its %u MB of apart address space\n",
+                            total >> 20, capped >> 20, most >> 20, apart >> 20);
+                    most = capped;
+                }
+            }
+#endif
+#ifdef NX2_LOADER
             // (A game that declares 1 GB+ of VirtualAddressMemory and has only fixed top-level heaps besides Reserved over-allocates
             // SetHeapSize when told the full 8992 MB while the host takes ~450-550 MB from the kernel pool, starving MapPhysicalMemory
             // (nx2-relink's issue 28: 7149 MB fixed + 1500 MB VAM). Trim `most` to max(fixed + 128 MB + apart,
@@ -375,7 +402,8 @@ int main(int argc, char **argv) {
                 static const char *const why[] = {"automatic", "game.cfg", "learned", "told"};
                 FILE *l = fopen(NX2_F("told-last"), "wb");
                 if (l) {
-                    fprintf(l, "mb=%u\nfrom=%s\n", nx2_told_mb, why[nx2_told_from & 3]);
+                    // (given: the memory the process has for the game, as the kernel took it back; fit.c's rule of the first table reads it)
+                    fprintf(l, "mb=%u\nfrom=%s\ngiven=%u\n", nx2_told_mb, why[nx2_told_from & 3], (unsigned)(heap_given >> 20));
                     fclose(l);
                 }
             }

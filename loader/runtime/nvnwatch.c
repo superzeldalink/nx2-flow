@@ -40,7 +40,77 @@ static void mark(u32 k, u32 n, u32 phase, u64 a, u64 b, u64 r) {
     nx2_nvn_ring[at] = (struct nx2_nvn_mark){.thread = tls, .a = a, .b = b, .r = r, .call = n, .what = (u16)k, .phase = (u16)phase};
 }
 
-static u64 called(u32 k, u64 a, u64 b, u64 c, u64 d) {
+// The game's textures of 4 MB and more, by size, kind and who made them: how many, and how much of a pool's memory they take.
+// Why: a game that sizes what it draws into for a television of 3840 by 2160 takes several GB for it at its start whatever the
+// screen is (one game: 3.1 GB of pools, 60 MB of them ever written to; logs, 2026-12-09). Which textures those are, and which
+// place of the game's code asks for them, says what a patch has to make smaller. Asked of the driver itself as each is made.
+enum { TEXKINDS = 160, TEX_FRAMES = 8 };
+static struct {
+    u32 w, h, d, levels, format, target, count;
+    u64 bytes, from[TEX_FRAMES];
+} texkinds[TEXKINDS];
+static u32 ntexkinds, tex_lock, tex_count, tex_missed;
+static u64 tex_bytes;
+static void *device_seen;
+typedef int (*GetInt)(const void *);
+typedef u64 (*GetSize)(const void *);
+static void texture_seen(u64 texture, u64 builder, u64 back, u64 frame) {
+    static GetInt width, height, depth, levels, format, target;
+    static GetSize storage;
+    static int asked;
+    if (!device_seen) return;
+    if (!__atomic_exchange_n(&asked, 1, __ATOMIC_ACQUIRE)) {
+        width = (GetInt)real_get(device_seen, "nvnTextureGetWidth"), height = (GetInt)real_get(device_seen, "nvnTextureGetHeight");
+        depth = (GetInt)real_get(device_seen, "nvnTextureGetDepth"), levels = (GetInt)real_get(device_seen, "nvnTextureGetLevels");
+        format = (GetInt)real_get(device_seen, "nvnTextureGetFormat"), target = (GetInt)real_get(device_seen, "nvnTextureGetTarget");
+        __atomic_store_n(&storage, (GetSize)real_get(device_seen, "nvnTextureBuilderGetStorageSize"), __ATOMIC_RELEASE);
+    }
+    const GetSize size_of = __atomic_load_n(&storage, __ATOMIC_ACQUIRE);
+    if (!size_of || !width || !height || !depth || !levels || !format || !target) return;
+    const u64 bytes = size_of((const void *)builder);
+    __atomic_add_fetch(&tex_count, 1, __ATOMIC_RELAXED), __atomic_add_fetch(&tex_bytes, bytes, __ATOMIC_RELAXED);
+    if (bytes < (4ull << 20)) return;
+    const void *t = (const void *)texture;
+    const u32 w = (u32)width(t), h = (u32)height(t), d = (u32)depth(t), l = (u32)levels(t), f = (u32)format(t), g = (u32)target(t);
+    u64 from[TEX_FRAMES];
+    nx2_mem_callers(back, frame, from, TEX_FRAMES);
+    u32 spins = 0;
+    while (__atomic_exchange_n(&tex_lock, 1, __ATOMIC_ACQUIRE)) nx2_spin_backoff(&spins);
+    u32 k = 0;
+    for (; k < ntexkinds; k++)
+        if (texkinds[k].w == w && texkinds[k].h == h && texkinds[k].d == d && texkinds[k].levels == l && texkinds[k].format == f && texkinds[k].target == g &&
+            !memcmp(texkinds[k].from, from, sizeof from))
+            break;
+    const int fresh = k == ntexkinds && k < TEXKINDS;
+    if (fresh) {
+        texkinds[k].w = w, texkinds[k].h = h, texkinds[k].d = d, texkinds[k].levels = l, texkinds[k].format = f, texkinds[k].target = g;
+        memcpy(texkinds[k].from, from, sizeof from);
+        ntexkinds++;
+    }
+    if (k < TEXKINDS) texkinds[k].count++, texkinds[k].bytes += bytes;
+    else tex_missed++;
+    __atomic_store_n(&tex_lock, 0, __ATOMIC_RELEASE);
+    if (fresh) {
+        char line[260];
+        nx2_mem_callers_text(from, TEX_FRAMES, line, sizeof line);
+        nx2_log("[nvn] a texture of %u by %u by %u, %u levels, format %u, target %u: %u KB of a pool; made from %s\n", (u64)w, (u64)h, (u64)d, (u64)l, (u64)f, (u64)g,
+                bytes >> 10, line);
+    }
+}
+void nx2_nvn_textures_said(void) {
+    const u32 n = ntexkinds;
+    if (!tex_count) return;
+    nx2_log("[nvn] the game has made %u textures, %u MB of pools' memory in all; those of 4 MB and more, by size and maker (%u kinds; %u more not kept):\n",
+            (u64)tex_count, tex_bytes >> 20, (u64)n, (u64)tex_missed);
+    for (u32 k = 0; k < n; k++) {
+        char line[260];
+        nx2_mem_callers_text(texkinds[k].from, TEX_FRAMES, line, sizeof line);
+        nx2_log("[nvn]   %u of %u by %u by %u, %u levels, format %u, target %u: %u MB in all; from %s\n", (u64)texkinds[k].count, (u64)texkinds[k].w,
+                (u64)texkinds[k].h, (u64)texkinds[k].d, (u64)texkinds[k].levels, (u64)texkinds[k].format, (u64)texkinds[k].target, texkinds[k].bytes >> 20, line);
+    }
+}
+
+static u64 called(u32 k, u64 a, u64 b, u64 c, u64 d, u64 back, u64 frame) {
     const u32 n = __atomic_add_fetch(&watched[k].calls, 1, __ATOMIC_RELAXED);
     mark(k, n, 0, a, b, 0);
     // (how fast the game runs, in the log: the pictures it showed over each stretch of 256, a few hundred lines at most. A game
@@ -95,20 +165,40 @@ static u64 called(u32 k, u64 a, u64 b, u64 c, u64 d) {
     if (nx2_nvnlock && !--depth) __atomic_store_n(&owner, 0, __ATOMIC_RELEASE);
     mark(k, n, 1, a, b, r);
     if (n <= 6) nx2_log("[nvn] %s, call %u: back (%x)\n", watched[k].name, (u64)n, r);
+    if ((r & 0xFF) && !strcmp(watched[k].name, "nvnTextureInitialize")) texture_seen(a, b, back, frame);
     // (the functions that make something answer whether they could: one that couldn't is always said, with what it was asked)
     if (!(r & 0xFF) && strstr(watched[k].name, "Initialize"))
         nx2_log("[nvn] %s, call %u, COULD NOT: (%x, %x, %x, %x) gave %x\n", watched[k].name, (u64)n, a, b, c, d, r);
     return r;
 }
 #define ENTRY(k) \
-    static u64 entry##k(u64 a, u64 b, u64 c, u64 d) { return called(k, a, b, c, d); }
+    static u64 entry##k(u64 a, u64 b, u64 c, u64 d) { \
+        return called(k, a, b, c, d, (u64)__builtin_return_address(0), *(const u64 *)__builtin_frame_address(0)); \
+    }
 ENTRY(0) ENTRY(1) ENTRY(2) ENTRY(3) ENTRY(4) ENTRY(5) ENTRY(6) ENTRY(7) ENTRY(8) ENTRY(9) ENTRY(10) ENTRY(11)
 ENTRY(12) ENTRY(13) ENTRY(14) ENTRY(15) ENTRY(16) ENTRY(17) ENTRY(18) ENTRY(19) ENTRY(20) ENTRY(21) ENTRY(22) ENTRY(23)
 static const Fn4 entries[WATCHED] = {entry0,  entry1,  entry2,  entry3,  entry4,  entry5,  entry6,  entry7,  entry8,  entry9,  entry10, entry11,
                                      entry12, entry13, entry14, entry15, entry16, entry17, entry18, entry19, entry20, entry21, entry22, entry23};
 
+// (lazy memory, lazy.c: a pool's memory is the graphics processor's too, and the driver hands it to the kernel whole, where a page
+// not mapped yet is an error and not a fault. Mapped as the pool is given it, before the driver sees it.)
+typedef void (*SetStorage)(void *builder, void *memory, u64 size);
+static SetStorage real_set_storage;
+static int lazy_only;  // (<folder>/nvnnative with lazy memory: nothing watched but that)
+static void set_storage_lazy(void *builder, void *memory, u64 size) {
+    nx2_lazy_commit((u64)memory, size);
+    real_set_storage(builder, memory, size);
+}
+
 static void *get_watched(void *device, const char *name) {
     void *p = real_get(device, name);
+    if (device) device_seen = device;
+    if (p && !strcmp(name, "nvnMemoryPoolBuilderSetStorage") && __atomic_load_n(&nx2_lazy.on, __ATOMIC_ACQUIRE)) {
+        real_set_storage = (SetStorage)p;
+        nx2_log("[nvn] the game asks for %s: its pools' memory is mapped first (lazy memory)\n", name);
+        return (void *)set_storage_lazy;
+    }
+    if (lazy_only) return p;
     // the queue's and the window's functions that take a few whole numbers or pointers, and nothing by value in a vector register
     const int queue = !strncmp(name, "nvnQueue", 8), window = !strncmp(name, "nvnWindow", 9);
     // (and what is made of the game's own memory and data: a pool of memory, a texture, a buffer, a program of shaders)
@@ -170,7 +260,9 @@ void *nx2_nvn_watch(const char *name) {
             static int said;
             fclose(f);
             if (!said++) nx2_log("[nvn] <folder>/nvnnative: the game's driver is not watched, and the log has no line of how fast the game runs\n");
-            return NULL;
+            if (!nx2_lazy_want) return NULL;
+            lazy_only = 1;  // (but for its pools' memory, which lazy memory maps first)
+            return (void *)loader_watched;
         }
     }
     return (void *)loader_watched;

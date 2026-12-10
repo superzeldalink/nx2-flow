@@ -837,6 +837,13 @@ void *nx2_override(const char *name) {
         extern void *nx2_nvn_watch(const char *name);  // (nvnwatch.c: the driver's own functions, counted as the game calls them)
         void *watch = nx2_nvn_watch(name);
         if (watch) return watch;
+#ifdef NX2_LOADER
+        {  // (volume.c: what the game asks of its sound's output is said in the log, and game.cfg's "volume" applied)
+            extern void *nx2_volume_override(const char *name);
+            void *volume = nx2_volume_override(name);
+            if (volume) return volume;
+        }
+#endif
 #ifdef NX2_GAME_MB
         if (!strcmp(name, "_ZN2nn2fs18CreateCacheStorageEill") && nx2_has_sd_save_fs())
             return nx2_create_cache_storage;

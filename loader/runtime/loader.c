@@ -591,8 +591,14 @@ int nx2_load(void) {
     if (nx2_whole && nx2_map_modules()) {
         nx2_log("[load] the modules couldn't be put in memory: the game isn't started\n");
         nx2_log_flush();
+#ifdef NX2_LOADER
+        nx2_spare_tried();
+#endif
         return -1;
     }
+#ifdef NX2_LOADER
+    nx2_spare_tried();  // (spare.c: the modules put in place in the process's own spare code pages are there, and the program still is)
+#endif
     module_list.next = module_list.prev = (ModuleObject *)&module_list;
     build_table();
     for (unsigned k = 0; k < nx2_module_count; k++) relocate(k);
@@ -674,6 +680,7 @@ void __libnx_exception_handler(ThreadExceptionDump *ctx) {
         if (frame[0] <= fp) break;
         fp = frame[0];
     }
+    nx2_lazy_status("at the fault");
     nx2_crash_now("a fault in the game's code, which the console handed to the program (the log's lines that begin \"[fault]\" say where)");
 }
 
@@ -715,6 +722,16 @@ void nx2_told_ran_short(u32 rc) {
     u64 total = 0;
     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     nx2_log("[nx2] the game ran short of memory (%x): it was told of %u MB, the process has %u MB\n", (u64)rc, (u64)nx2_told_mb, total >> 20);
+    nx2_heaps_short(nx2_game_mapped());  // (heaps.c: from here on a table of heaps that fits is kept for the next start, fit.c)
+    nx2_mem_census("when the game ran short");
+    nx2_mem_touched("when the game ran short");
+    // (Nothing of the C library on a thread of the game's: it has no state of libnx's there, and libnx ends the program at the
+    // first call that needs one ("BadReent", svcBreak (0, 0x1959, 4)). Both games that were refused a mapping ended so, here, at
+    // the fopen below, before they were given the refusal their own code is written to take; logs, 2026-12-09.)
+    if (*(const volatile u32 *)((const u8 *)armGetTls() + 0x1E0) != 0x21545624) {
+        nx2_log("[nx2] (a thread of the game's: nothing is written to the card here; the game is given the refusal)\n");
+        return;
+    }
     FILE *f = fopen(NX2_F("told-last"), "ab");
     if (f) {
         fprintf(f, "short=1\n");
@@ -756,6 +773,7 @@ static void watch(void *arg) {
                 }
             }
             if (RUNNING_ONLY && n >= 10 && n % 5 == 0) nx2_log("[watch] look %d\n", (s64)n);
+            if (n % 30 == 29) nx2_lazy_status("now");
             nx2_peek_say(n);
             if (pause_at && n == pause_at) {
                 extern u32 nx2_threads[96];
@@ -876,6 +894,29 @@ void nx2_start(u32 main_thread) {
                 asked ? "NOT told to this port" : "told to this port");
         extern void nx2_fault_loader(void);  // (fault_raw.c)
         nx2_fault_loader();
+        nx2_mem_census("as the game is started");
+        // (lazy memory, lazy.c: set up now that a fault comes to this program, before the game's first SetHeapSize. The game is told
+        // of game.cfg's "memory", or the console's own 8992 MB, whatever the title this was started over has: it uses only what it
+        // touches.)
+#ifdef NX2_LOADER
+        if (nx2_lazy_want) {
+            extern u64 nx2_heap_most(void);
+            extern void nx2_heap_most_set(u64 most);
+            const u64 now = nx2_heap_most(), most = nx2_game_cfg_mb ? (u64)nx2_game_cfg_mb << 20 : 8992ull << 20;
+            if (!now) {
+                nx2_log("[lazy] the game's heap isn't the kernel's own on this start: lazy memory is not used\n");
+            } else if (nx2_lazy_start(most)) {
+                nx2_heap_most_set(most & ~0x1FFFFFull);
+                nx2_told_mb = (u32)(most >> 20);
+                nx2_log("[lazy] the game is told of %u MB (it was to be told of %u MB)\n", most >> 20, now >> 20);
+                FILE *l = fopen(NX2_F("told-last"), "wb");
+                if (l) {
+                    fprintf(l, "mb=%u\nfrom=lazy\n", nx2_told_mb);
+                    fclose(l);
+                }
+            }
+        }
+#endif
         extern void nx2_pac_test(void);  // (pactest.c)
         nx2_pac_test();
         extern void nx2_net_watch(void);  // (netwatch.c)
@@ -893,6 +934,9 @@ void nx2_start(u32 main_thread) {
         if (off) fclose(off);
         else if (R_SUCCEEDED(threadCreate(&watcher, watch, NULL, NULL, 0x8000, 0x2B, -2))) threadStart(&watcher);
     }
+#ifdef NX2_LOADER
+    nx2_heaps_watch();  // (the game's own heaps, measured as it runs: heaps.c)
+#endif
     // The main thread's local region is the game's from here, and a game's starts as zeros. The host library's record of the thread
     // was still in its last 32 bytes, where a later SDK keeps a pointer of its C library's: a game
     // (SDK 16.2) followed the host's record as that pointer, in pthread_self, from its initializers (crash report, 2026-11-22).

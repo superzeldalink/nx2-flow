@@ -7,7 +7,11 @@
     .balign 4
     .global __wrap___libnx_exception_entry
     .type __wrap___libnx_exception_entry, %function
+    .global nx2_fault_entry_logged
+// (lazy memory's look comes first, lazy_entry.s: a touch of its heap is mapped and resumed there; anything else comes back here)
 __wrap___libnx_exception_entry:
+    b nx2_lazy_entry
+nx2_fault_entry_logged:
     adrp x9, nx2_fault_room
     add x9, x9, :lo12:nx2_fault_room
     add x9, x9, #0x8000

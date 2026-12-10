@@ -14,6 +14,8 @@ static Nx2BcatState bcat_state;
 
 static u8 *heap_base;
 static u64 heap_max, heap_now;
+volatile u32 nx2_heap_first_mb, nx2_heap_first_written;  // (the same figure whatever the table says: <folder>/heap-first, for fit.c's rule of the first table)
+volatile u32 nx2_heap_less_mb, nx2_heap_less_written;  // (the first heap: told of less this many MB; log.c writes <folder>/heap-less)
 static u32 heap_size_called;
 void nx2_heap_set(void *base, u64 size) {
     heap_base = base, heap_max = size;
@@ -27,6 +29,14 @@ void nx2_heap_live(u64 base, u64 host, u64 most) {
     live_base = base, live_host = host, heap_max = most;
     __atomic_store_n(&heap_size_called, 0, __ATOMIC_RELEASE);
 }
+// (loader.c, for lazy memory: what the game may ask as its heap, 0 when its heap isn't the kernel's own; and that figure changed)
+u64 nx2_heap_most(void) { return live_base ? heap_max : 0; }
+// (heaps.c: where the game's heap is and how large the game has made it; 0 bytes before it has asked for one)
+void nx2_heap_game(u64 *base, u64 *size) {
+    *base = live_base ? live_base + live_host : (u64)heap_base;
+    *size = __atomic_load_n(&heap_size_called, __ATOMIC_ACQUIRE) ? heap_now : 0;
+}
+void nx2_heap_most_set(u64 most) { heap_max = most; }
 // (<folder>/vam: the pool for the game's address regions comes after the host's part, before the game's heap, and is the host's
 // from then on: the game's SetHeapSize makes the kernel's heap the host's part, the pool and what it asks; vam.c)
 void nx2_heap_pool(u64 mb) {
@@ -43,6 +53,10 @@ void nx2_heap_pool(u64 mb) {
 }
 
 static u32 counts[0xC0];
+static u64 game_phys;  // bytes the game has mapped itself (MapPhysicalMemory, less UnmapPhysicalMemory)
+// (loader.c: bytes the game has mapped beside its heap, as they stand)
+u64 nx2_game_mapped(void) { return __atomic_load_n(&game_phys, __ATOMIC_RELAXED); }
+void nx2_lazy_meminfo(MemoryInfo *mi, u64 addr);  // lazy.c
 
 static const char *name_of(u32 n) {
     switch (n) {
@@ -398,6 +412,9 @@ static int listed(const char *list, const char *name) {
 // (the ones no stand-in is of use for: with nothing behind them there is no picture, no pad, no file)
 static int never_stood(const char *n) {
     static const char *const core[] = {"nv", "vi:", "dispdrv", "gsv", "hid", "fsp", "applet", "aud", "ldr", "sm:", "lm", "apm", "set", "time", "pl:"};
+    // (auddmg:u, the Switch 2's list of virtual audio inputs: a Switch title isn't given it, and a game that only asks which
+    // inputs there are is answered "none" by a stand-in, where its SDK ends the program on the refusal; log, 2026-12-08)
+    if (starts(n, "auddmg")) return 0;
     for (u32 k = 0; k < sizeof core / sizeof *core; k++)
         if (starts(n, core[k])) return 1;
     return 0;
@@ -529,6 +546,115 @@ static void stood_answer(u64 *r, u8 *m, u32 h, const char *who) {
     put32(m + 4, ((copy || move) ? 0x80000000u : 0) | (0xF0 - o) / 4);
     r[0] = 0;
 }
+// ---------------------------------------------------------------- audio factory
+// A fake aud:u session backed by audout:u and audren:u from the game's own SM. On a Switch 1 host the unified audio service
+// (aud:u) is refused, but the two manager services it fronts are given; a game's SDK that opens aud:u is given a session of this
+// port's own instead, and its requests to open the managers are routed to the real ones (2026-12-02).
+static struct { u32 root; u32 sm; } audio_roots[8];
+static const char *const audio_mgr_names[] = {"audout:u", "audren:u"};
+
+static void audio_forget(u32 handle) {
+    if (!handle) return;
+    sessions_take();
+    for (u32 i = 0; i < sizeof audio_roots / sizeof *audio_roots; i++)
+        if (audio_roots[i].root == handle) audio_roots[i].root = audio_roots[i].sm = 0;
+    sessions_give();
+}
+static u32 audio_root_create(u32 sm) {
+    u32 root = 0;
+    sessions_take();
+    for (u32 i = 0; i < sizeof audio_roots / sizeof *audio_roots; i++) {
+        if (audio_roots[i].root) continue;
+        root = stood_handle();
+        audio_roots[i].root = root;
+        audio_roots[i].sm = sm;
+        break;
+    }
+    sessions_give();
+    return root;
+}
+static int audio_root_sm(u32 root, u32 *sm) {
+    int found = 0;
+    sessions_take();
+    for (u32 i = 0; i < sizeof audio_roots / sizeof *audio_roots; i++) {
+        if (audio_roots[i].root != root) continue;
+        *sm = audio_roots[i].sm;
+        found = 1;
+        break;
+    }
+    sessions_give();
+    return found;
+}
+// Ask the game's own SM session for one of the two audio managers (0: audout:u, 1: audren:u).
+static u32 audio_open_manager(u32 sm, u32 index, u32 *manager) {
+    TipcService session;
+    tipcCreate(&session, sm);
+    const SmServiceName name = smEncodeName(audio_mgr_names[index]);
+    *manager = 0;
+    const Result rc = tipcDispatchIn(&session, 1, name,
+        .out_handle_attrs = { SfOutHandleAttr_HipcMove }, .out_handles = manager);
+    if (R_SUCCEEDED(rc) && !*manager) return 0xE401;  // (the kernel's "invalid handle")
+    return rc;
+}
+static void audio_root_reply(u8 *m, int tipc, u32 context, u32 result, u32 moved, int pointer_size) {
+    for (u32 k = 0; k < 0x100; k++) m[k] = 0;
+    if (moved) {
+        put32(m + 8, 1u << 5);
+        put32(m + 12, moved);
+    }
+    const u32 handles = moved ? 0x80000000u : 0;
+    if (tipc) {
+        put32(m + 4, handles | 1);
+        put32(m + (moved ? 16 : 8), result);
+    } else {
+        put32(m + 4, handles | (pointer_size ? 9u : 8u));
+        put32(m + 16, 0x4F434653);  // "SFCO"
+        put32(m + 24, result);
+        put32(m + 28, context);
+        if (pointer_size) put32(m + 32, 0xFFFF);  // the pointer buffer's size
+    }
+}
+// A message to the fake aud:u root session. 1: answered here. 0: not one of ours.
+static int audio_root_dispatch(u64 *r, u8 *m, u32 root) {
+    u32 sm = 0;
+    if (!audio_root_sm(root, &sm)) return 0;
+    const u32 header = rd32(m), type = header & 0xFFFFu;
+    if (type == 2 || type == 15) {  // close (CMIF 2 or TIPC 15)
+        audio_forget(root);
+        r[0] = 0xF601;
+        return 1;
+    }
+    const int is_tipc = type >= 16;
+    const int cmif_cmd = type >= 4 && type <= 7;
+    const int no_desc = !(header >> 16) && !(rd32(m + 4) & ~0x3FFu);
+    const int cmif_ok = cmif_cmd && no_desc && rd32(m + 4) >= 8 && rd32(m + 16) == 0x49434653;  // "SFCI"
+    const u32 context = cmif_ok ? rd32(m + 28) : 0;
+    const u32 command = is_tipc ? type - 16 : cmif_ok ? rd32(m + 24) : ~0u;
+    const int control = cmif_ok && (type == 5 || type == 7);
+    u32 moved = 0;
+    u32 rc = 0x1D59;  // bad input (the fallback: an unrecognised command)
+    int psz = 0;
+    if (control && command == 3) {  // QueryPointerBufferSize
+        rc = 0;
+        psz = 1;
+    } else if (sm && control && (command == 2 || command == 4)) {  // CloneCurrentObject / CloneCurrentObjectEx
+        moved = audio_root_create(sm);
+        if (moved) { session_set(moved, "~nAaud:u", NULL, ~0u); rc = 0; }
+    } else if (!control && (command == 1 || command == 2) && ((is_tipc && no_desc) || cmif_ok)) {
+        // command 1: open audout:u, command 2: open audren:u
+        const u32 idx = command - 1;
+        rc = sm ? audio_open_manager(sm, idx, &moved) : 0xE401;
+        if (R_SUCCEEDED(rc)) session_set(moved, audio_mgr_names[idx], NULL, ~0u);
+        else moved = 0;
+        nx2_log("[audio-compat] open %s: %x\n", audio_mgr_names[idx], (u64)rc);
+    } else {
+        nx2_log("[audio-compat] unsupported audio request type %u command %u\n", (u64)type, (u64)command);
+    }
+    audio_root_reply(m, is_tipc, context, rc, moved, psz);
+    r[0] = 0;
+    return 1;
+}
+
 // Is any other form of the service given to the title? Asked of sm: itself with the game's own request, the name changed: a
 // session that is given is closed again at once.
 static int family_given(u8 *m, const u8 *asked, u32 sm, const char *name) {
@@ -604,6 +730,10 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
                     return;
                 }
             }
+        }
+        if (audio_root_dispatch(r, m, h)) {
+            if (said) bytes_said("answered here", m);
+            return;
         }
         stood_answer(r, m, h, who);
         if (said) bytes_said("answered here", m);
@@ -809,7 +939,28 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
             u32 mine = 0;
             u8 refusal[0x100];  // (sm:'s own answer, kept: the looks at the service's family write over it)
             for (u32 k = 0; k < 0x100; k++) refusal[k] = m[k];
-            if (never_stood(text))
+            // (aud:u, the audio factory: on a Switch 1 host this service is refused, but audout:u and audren:u
+            // are given directly; a fake aud:u session routes the game's requests to them, 2026-12-02)
+            if (text[0] == 'a' && text[1] == 'u' && text[2] == 'd' && text[3] == ':' && text[4] == 'u' && !text[5]) {
+                int both = 1;
+                for (u32 i = 0; i < 2 && both; i++) {
+                    u32 probe = 0;
+                    if (R_SUCCEEDED(audio_open_manager(h, i, &probe)) && probe)
+                        svcCloseHandle(probe);
+                    else
+                        both = 0;
+                }
+                if (both) {
+                    mine = audio_root_create(h);
+                    if (mine) {
+                        session_set(mine, "~nAaud:u", NULL, ~0u);
+                        nx2_log("[audio-compat] aud:u refused (1015): using a local audio factory backed by audout:u and audren:u\n");
+                    }
+                }
+            }
+            if (mine)
+                ;  // (the audio factory, above)
+            else if (never_stood(text))
                 nx2_log("[ipc]   and the port can't stand in for that one: a game that needs it needs another game to be started over\n");
             else if (__atomic_load_n(&stood_count, __ATOMIC_RELAXED) < STOOD && (forced || !family_given(m, asked, h, text))) {
                 u32 index = __atomic_load_n(&stood_count, __ATOMIC_RELAXED);
@@ -891,6 +1042,9 @@ int nx2_svc(u64 *r, u32 n) {
     }
 #endif
     const u32 seen = n < 0xC0 ? __atomic_fetch_add(&counts[n], 1, __ATOMIC_RELAXED) : 0;
+    // (lazy memory, lazy.c: the heap's memory a call hands to the kernel is mapped first, since the kernel answers memory that isn't
+    // with an error where the game's own touch of it would fault and be mapped)
+    if (__atomic_load_n(&nx2_lazy.on, __ATOMIC_RELAXED)) nx2_lazy_svc(n, r);
 #ifdef NX2_GAME_MB
     // (The first use of each system call, always said: one the kernel doesn't allow this process, which is an installed Switch
     // game's, ends the program at once and with no word, as a try of this port's own showed; 2026-11-24.)
@@ -977,6 +1131,7 @@ int nx2_svc(u64 *r, u32 n) {
     }
     // (a handle of the port's own, standing for a service the started-over title may not open: closed, reset, waited on here)
     if ((n == 0x16 || n == 0x17 || n == 0x12) && STOOD_HANDLE(r[0])) {
+        if (n == 0x16) audio_forget((u32)r[0]);  // (CloseHandle: free the audio factory's slot, if it was one)
         r[0] = 0;
         return 1;
     }
@@ -1013,6 +1168,23 @@ int nx2_svc(u64 *r, u32 n) {
         // The host initially held almost all process memory in its heap. Report a configured
         // total to the game and update its used amount as the kernel's free memory changes.
         const u32 type = (u32)r[1];
+        if (__atomic_load_n(&nx2_lazy.on, __ATOMIC_ACQUIRE)) {
+            // (lazy memory, lazy.c: the alias region ends where the heap begins, the heap region is the heap. The memory in use counts
+            // the heap as the game set it, all of it, and what the game mapped itself: not what of the heap is mapped, which the game
+            // would take for memory it may still ask for.)
+            u64 v;
+            if (r[2] == CUR_PROCESS_HANDLE && !r[3] && nx2_lazy_info(type, &v)) {
+                r[0] = 0, r[1] = v;
+                return 1;
+            }
+            if ((type == 6 || type == 7 || type == 21 || type == 22) && heap_max) {
+                const u64 total = (128ull << 20) + heap_max;
+                u64 used = 128ull << 20;
+                if (__atomic_load_n(&heap_size_called, __ATOMIC_ACQUIRE)) used += heap_now + __atomic_load_n(&game_phys, __ATOMIC_RELAXED);
+                r[0] = 0, r[1] = type == 6 || type == 21 ? total : used < total ? used : total;
+                return 1;
+            }
+        }
 #ifdef NX2_GAME_MB
         // Keep the configured total plus 128 MiB for the program. Report used memory so
         // total minus used follows the kernel's live free memory within that budget.
@@ -1153,18 +1325,17 @@ int nx2_svc(u64 *r, u32 n) {
     case 0x2C:
     case 0x2D: {  // MapPhysicalMemory, UnmapPhysicalMemory(address, size): done here, so that what the kernel says is seen
         const u32 rc = n == 0x2C ? svcMapPhysicalMemory((void *)r[0], r[1]) : svcUnmapPhysicalMemory((void *)r[0], r[1]);
-        static u64 mapped;
         static u32 said;
         u64 now;
         if (rc) {
-            now = __atomic_load_n(&mapped, __ATOMIC_RELAXED);
+            now = __atomic_load_n(&game_phys, __ATOMIC_RELAXED);
         } else if (n == 0x2C) {
-            now = __atomic_add_fetch(&mapped, r[1], __ATOMIC_RELAXED);
+            now = __atomic_add_fetch(&game_phys, r[1], __ATOMIC_RELAXED);
         } else {
-            u64 cur = __atomic_load_n(&mapped, __ATOMIC_RELAXED);
+            u64 cur = __atomic_load_n(&game_phys, __ATOMIC_RELAXED);
             do {
                 now = cur > r[1] ? cur - r[1] : 0;
-            } while (!__atomic_compare_exchange_n(&mapped, &cur, now, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+            } while (!__atomic_compare_exchange_n(&game_phys, &cur, now, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
         }
         const u32 k = __atomic_add_fetch(&said, 1, __ATOMIC_RELAXED);
         // (A refusal is said the first sixteen times and then at each power of two, not every time: a line's caller waits until
@@ -1187,6 +1358,7 @@ int nx2_svc(u64 *r, u32 n) {
 #endif
         }
 #ifdef NX2_LOADER
+        if (n == 0x2C && !rc) nx2_mem_big_mapped(r[0], r[1], r[19], r[18]);
         // (for lack of memory: out of memory, out of resource, a limit reached, as the kernel says them)
         if (n == 0x2C && (rc == 0xD001 || rc == 0xCE01 || rc == 0x10801 || rc == 0xFA01)) nx2_told_ran_short(rc);
 #endif
@@ -1250,6 +1422,16 @@ int nx2_svc(u64 *r, u32 n) {
 #endif
     case 0x01: {  // SetHeapSize(out address, size): the host's heap is this program's; the game's is a block of it
         const u64 size = r[1];
+        {  // (lazy memory, lazy.c: the heap is a range of the alias region, mapped as it is touched)
+            u32 rc;
+            u64 at;
+            if (nx2_lazy_heap(size, &rc, &at)) {
+                if (!rc) heap_now = size;
+                __atomic_store_n(&heap_size_called, 1, __ATOMIC_RELEASE);
+                r[0] = rc, r[1] = at;
+                return 1;
+            }
+        }
         if (live_base) {  // (a Switch 2 game's: the kernel's own heap, made larger after the host's part)
             void *at = NULL;
             // (More than the game was told of: refused with the kernel's own word for it, "limit reached". The SDK turns that
@@ -1258,6 +1440,29 @@ int nx2_svc(u64 *r, u32 n) {
             const u32 rc = size > heap_max ? 0x10801 : svcSetHeapSize(&at, live_host + size);
             nx2_log("[svc] SetHeapSize %x (%u MB): the kernel's heap made the host's %u MB and that: %x%s\n", size, size >> 20, live_host >> 20, (u64)rc,
                     size > heap_max ? " (more than the game was told of)" : rc ? " (REFUSED)" : "");
+#ifdef NX2_LOADER
+            if (!__atomic_load_n(&heap_size_called, __ATOMIC_ACQUIRE) && size && size <= heap_max) {
+                // The game's first heap: what it was told of less a figure of its own (its nninitStartup's: the memory it means to
+                // map beside its heap). A game's table of heaps says 2076 MB for that stretch and its code takes 1076 MB off: told
+                // by the table's figure, its first heap was 1000 MB more than the process had, and the SDK ended it there (log,
+                // 2026-12-09). So the figure is measured here, said, and kept for the next start (<folder>/heap-less; log.c writes
+                // it, game.c reads it).
+                const u32 less = (u32)((heap_max - size) >> 20);
+                u64 total = 0, used = 0;
+                svcGetInfo(&total, 6, CUR_PROCESS_HANDLE, 0), svcGetInfo(&used, 7, CUR_PROCESS_HANDLE, 0);
+                nx2_log("[svc] the game's heap is what it is told of less %u MB (told of %u MB; its table of heaps keeps %u MB apart); the process has %u MB "
+                        "free %s\n", (u64)less, heap_max >> 20, (u64)nx2_game_apart_mb, (total > used ? total - used : 0) >> 20, rc ? "now" : "after it");
+                if (less >= 64 && less != nx2_game_apart_mb) nx2_heap_less_mb = less;
+                if (less >= 64) nx2_heap_first_mb = less;
+                if (rc) {
+                    nx2_log("[svc] THE GAME'S FIRST HEAP IS MORE THAN THE PROCESS HAS: it was told of too much for a heap that is what it is told of less %u MB. "
+                            "The next start tells it of less (<folder>/heap-less is written now); if its fixed heaps don't fit in that, its table of heaps "
+                            "has to be cut (nx2-fit/fitheap.py --less %u)\n", (u64)less, (u64)less);
+                    for (int k = 0; k < 100 && ((nx2_heap_less_mb && !nx2_heap_less_written) || (nx2_heap_first_mb && !nx2_heap_first_written)); k++)
+                        svcSleepThread(10000000);  // (before the SDK ends the game)
+                }
+            }
+#endif
             if (!rc) heap_now = size;
             __atomic_store_n(&heap_size_called, 1, __ATOMIC_RELEASE);
             r[0] = rc;
@@ -1284,12 +1489,13 @@ int nx2_svc(u64 *r, u32 n) {
         // outside the host image; homebrew NROs begin with `b +0x80` (0x14000020) and "HOMEBREW" at +8,
         // which Switch 2 SDK 20 treats as a ModuleVersion offset and data-aborts dereferencing
         // `base + 0x454D4F48`.
-        if (!nx2_whole) return 0;
+        const int lazy = __atomic_load_n(&nx2_lazy.on, __ATOMIC_ACQUIRE);
+        if (!nx2_whole && !lazy) return 0;
         extern char _start[];
         const u64 host_base = (u64)_start;
         static u64 host_code_end;
         u64 end = __atomic_load_n(&host_code_end, __ATOMIC_ACQUIRE);
-        if (!end) {
+        if (!end && nx2_whole) {
             u64 at = host_base;
             for (int k = 0; k < 8; k++) {
                 MemoryInfo hi;
@@ -1307,13 +1513,23 @@ int nx2_svc(u64 *r, u32 n) {
         const u32 rc = svcQueryMemory(&mi, &pi, r[2]);
         if (R_SUCCEEDED(rc)) {
             const u32 type = mi.type & 0xFFu;
-            if (type == MemType_CodeStatic ||
-                (type == MemType_ModuleCodeStatic && mi.addr >= host_base && mi.addr < end)) {
+#ifdef NX2_LOADER
+            // (A game's module put in place in the process's own spare code pages, spare.c, is code of the process's own to the
+            // kernel, as the host's is. It is not hidden, and is shown as what the loader service's mapping of it was: that is
+            // what the SDK's search for its modules has been given, and found them by.)
+            if (nx2_spare_placed(mi.addr)) {
+                if (type == MemType_CodeStatic) mi.type = (mi.type & ~0xFFu) | MemType_ModuleCodeStatic;
+                else if (type == MemType_CodeMutable) mi.type = (mi.type & ~0xFFu) | MemType_ModuleCodeMutable;
+            } else
+#endif
+            if (nx2_whole && (type == MemType_CodeStatic ||
+                (type == MemType_ModuleCodeStatic && mi.addr >= host_base && mi.addr < end))) {
                 static u32 hid;
                 if (__atomic_fetch_add(&hid, 1, __ATOMIC_RELAXED) < 4)
                     nx2_log("[svc] QueryMemory: hid host segment %x..%x (type %u -> normal)\n", mi.addr, mi.addr + mi.size, (u64)type);
                 mi.type = (mi.type & ~0xFFu) | MemType_Normal;
             }
+            if (lazy) nx2_lazy_meminfo(&mi, r[2]);
             if (r[0]) *(MemoryInfo *)r[0] = mi;
         }
         r[0] = rc;
@@ -1323,6 +1539,7 @@ int nx2_svc(u64 *r, u32 n) {
 #endif
     case 0x07:  // ExitProcess
         nx2_log("[svc] the game exits\n");
+        nx2_lazy_status("as the game exits");
         for (u32 k = 0; k < 0xC0; k++)
             if (counts[k]) nx2_log("[svc] %2x %s: %u calls\n", (u64)k, name_of(k), (u64)counts[k]);
         nx2_exit();
@@ -1331,12 +1548,16 @@ int nx2_svc(u64 *r, u32 n) {
         u64 off;
         site_of(r, &module, &off);
         nx2_log("[svc] Break: reason %x, %x, %x, from %s+%x\n", r[0], r[1], r[2], module, off);
+        if (!(r[0] & 0x80000000u)) nx2_lazy_status("as the game ends itself");
         game_callers_said(r);
         if (r[1] && r[2] == 4) nx2_log("[svc] Break: the result given is %x\n", (u64) * (const u32 *)r[1]);
         if (r[0] & 0x80000000u) {  // a notification only: the game goes on
             r[0] = 0;
             return 1;
         }
+#ifdef NX2_LOADER
+        nx2_heaps_end("as the game ends itself");  // (its heaps as they stand, in the log and in <folder>/heaps.txt: heaps.c)
+#endif
         {
             const u32 given = r[1] && r[2] == 4 ? *(const u32 *)r[1] : 0;
             static char why[640];

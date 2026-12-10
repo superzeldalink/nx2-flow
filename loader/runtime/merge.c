@@ -225,7 +225,7 @@ int nx2_merge_plan(const char *wish) {
         at += up(m->end - m->data_off) + PAGE;
     }
     merged.size = at;
-    merged.image = merged.size < (1ull << 31) ? nx2_big_alloc(merged.size, 1) : NULL;
+    merged.image = merged.size < (1ull << 31) ? nx2_big_alloc_heap(merged.size, 1) : NULL;  // (the loader service maps it from the heap)
     if (!merged.image) {
         nx2_log("[merge] no memory for the image of %u modules (%u KB)\n", (u64)merged.count, merged.size >> 10);
         return -1;

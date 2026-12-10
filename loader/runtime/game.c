@@ -271,46 +271,85 @@ static int lz4_block(const u8 *src, u64 n, u8 *out, u64 out_size) {
 // come and go from the top, and neighbours joined again when they are given back.
 u8 *nx2_big_at;
 u64 nx2_big_size;
+// (Started over a Switch title on a Switch 2, the process has some 500 MB of its own code's pages that nothing uses, and that it
+// is charged for all the same: spare.c has them handed over, and they are the first place looked in. What is in them is not in
+// the heap, and the heap that is not kept is the game's. Their pieces are before the heap's in the table, and marked.)
+static u64 spare_low, spare_high, spare_all;
 #define PIECES 512
 static struct {
     u64 at, size;
-    u32 used;
+    u32 used, spare;
 } pieces[PIECES];
-static u32 npieces, pieces_lock;
-void *nx2_big_alloc(u64 size, int low) {
+static u32 npieces, pieces_lock, pieces_begun;
+static void pieces_begin(void) {  // (the lock is held)
+    if (pieces_begun) return;
+    pieces_begun = 1;
+    if (nx2_big_size) pieces[npieces].at = (u64)nx2_big_at, pieces[npieces].size = nx2_big_size, pieces[npieces].used = 0, pieces[npieces].spare = 0, npieces++;
+}
+// A stretch of the spare pages, the loader's from now on: more of the last one where it begins at that one's end and that is free.
+void nx2_big_spare(u64 at, u64 size) {
+    if (!size) return;
+    nx2_spin_lock(&pieces_lock);
+    pieces_begin();
+    u32 n = 0;
+    while (n < npieces && pieces[n].spare) n++;
+    int joined = 0;
+    if (n && !pieces[n - 1].used && pieces[n - 1].at + pieces[n - 1].size == at) {
+        pieces[n - 1].size += size, joined = 1;
+    } else if (npieces < PIECES) {
+        for (u32 k = npieces; k > n; k--) pieces[k] = pieces[k - 1];
+        npieces++;
+        pieces[n].at = at, pieces[n].size = size, pieces[n].used = 0, pieces[n].spare = 1, joined = 1;
+    }
+    if (joined) {
+        if (!spare_all || at < spare_low) spare_low = at;
+        if (at + size > spare_high) spare_high = at + size;
+        spare_all += size;
+    }
+    __atomic_store_n(&pieces_lock, 0, __ATOMIC_RELEASE);
+}
+static int in_spare(u64 p) { return spare_all && p >= spare_low && p < spare_high; }
+// where: 0 the spare pages first and the heap's stretch when they have no place for it, 1 the heap's stretch alone (what the
+// loader service maps code from has to be the heap's: a module's image and its bss, whole.c)
+static void *big_alloc(u64 size, int low, int where) {
     // (A size within a page of 2^64 wraps to 0 here, and then a page is given for it: a file that says it is that large would be
     //  read into that page. No such size is had.)
     if (size > UINT64_MAX - 0xFFF) return NULL;
     size = (size + 0xFFF) & ~0xFFFull;
     if (!size) size = 0x1000;
-    if (!nx2_big_size) return aligned_alloc(0x1000, size);  // (nothing was kept for it: the allocator's own, as before)
+    if (!nx2_big_size && (where || !spare_all)) return aligned_alloc(0x1000, size);  // (nothing was kept for it: the allocator's own, as before)
     nx2_spin_lock(&pieces_lock);
-    if (!npieces) pieces[0].at = (u64)nx2_big_at, pieces[0].size = nx2_big_size, pieces[0].used = 0, npieces = 1;
+    pieces_begin();
     int found = -1;
-    for (u32 k = 0; k < npieces; k++)
-        if (!pieces[k].used && pieces[k].size >= size && (found < 0 || !low)) found = (int)k;  // (kept in order: the first, or the last)
+    for (int pass = where ? 1 : 0; pass < 2 && found < 0; pass++)
+        for (u32 k = 0; k < npieces; k++)
+            if (pieces[k].spare == (u32)!pass && !pieces[k].used && pieces[k].size >= size && (found < 0 || !low)) found = (int)k;  // (kept in order: the first, or the last)
     u64 at = 0;
     if (found >= 0) {
         const u64 left = pieces[found].size - size;
+        const u32 spare = pieces[found].spare;
         if (left && npieces < PIECES) {
             // the piece split in two: what is asked for at its bottom (low) or at its top
             for (u32 k = npieces; k > (u32)found + 1; k--) pieces[k] = pieces[k - 1];
             npieces++;
             const u64 start = pieces[found].at;
             const int taken = low ? found : found + 1, rest = low ? found + 1 : found;
-            pieces[taken].at = low ? start : start + left, pieces[taken].size = size, pieces[taken].used = 1;
-            pieces[rest].at = low ? start + size : start, pieces[rest].size = left, pieces[rest].used = 0;
+            pieces[taken].at = low ? start : start + left, pieces[taken].size = size, pieces[taken].used = 1, pieces[taken].spare = spare;
+            pieces[rest].at = low ? start + size : start, pieces[rest].size = left, pieces[rest].used = 0, pieces[rest].spare = spare;
             at = pieces[taken].at;
         } else {
             pieces[found].used = 1, at = pieces[found].at;
         }
     }
     __atomic_store_n(&pieces_lock, 0, __ATOMIC_RELEASE);
+    if (!at && !nx2_big_size) return aligned_alloc(0x1000, size);  // (the spare pages are full and the heap has no stretch of its own)
     return (void *)at;
 }
+void *nx2_big_alloc(u64 size, int low) { return big_alloc(size, low, 0); }
+void *nx2_big_alloc_heap(u64 size, int low) { return big_alloc(size, low, 1); }
 void nx2_big_free(void *p) {
     if (!p) return;
-    if (!nx2_big_size || (u64)p < (u64)nx2_big_at || (u64)p >= (u64)nx2_big_at + nx2_big_size) {
+    if (!in_spare((u64)p) && (!nx2_big_size || (u64)p < (u64)nx2_big_at || (u64)p >= (u64)nx2_big_at + nx2_big_size)) {
         free(p);
         return;
     }
@@ -318,12 +357,13 @@ void nx2_big_free(void *p) {
     for (u32 k = 0; k < npieces; k++) {
         if (pieces[k].at != (u64)p || !pieces[k].used) continue;
         pieces[k].used = 0;
-        if (k + 1 < npieces && !pieces[k + 1].used) {
+        // (neighbours in the table are joined where they are neighbours in memory too: the spare pages' with their own, the heap's with its own)
+        if (k + 1 < npieces && !pieces[k + 1].used && pieces[k + 1].spare == pieces[k].spare && pieces[k].at + pieces[k].size == pieces[k + 1].at) {
             pieces[k].size += pieces[k + 1].size;
             for (u32 j = k + 1; j + 1 < npieces; j++) pieces[j] = pieces[j + 1];
             npieces--;
         }
-        if (k && !pieces[k - 1].used) {
+        if (k && !pieces[k - 1].used && pieces[k - 1].spare == pieces[k].spare && pieces[k - 1].at + pieces[k - 1].size == pieces[k].at) {
             pieces[k - 1].size += pieces[k].size;
             for (u32 j = k; j + 1 < npieces; j++) pieces[j] = pieces[j + 1];
             npieces--;
@@ -344,10 +384,12 @@ static void *big_grown(void *old, u64 had, u64 want, int low) {
 // What is past that is the game's to have: main.c makes the program's heap that much smaller, and says so here (trimmed).
 // (A game that maps memory as it runs and uses all there is had 190 MB less from the loader than from its port, of which the
 // loader used none: it stopped for a moment every twenty or thirty seconds, which its port did not; 2026-11-26.)
+// (The stretch is the heap's: its pieces are the table's last. The spare pages are not the kernel's to have back, and stay.)
 static u64 big_end_wanted(u64 cache) {
     u64 end = 0;
     nx2_spin_lock(&pieces_lock);
-    if (npieces && nx2_big_size && !pieces[npieces - 1].used) {
+    pieces_begin();
+    if (npieces && nx2_big_size && !pieces[npieces - 1].spare && !pieces[npieces - 1].used) {
         const u64 want = pieces[npieces - 1].at + ((cache + 0xFFF) & ~0xFFFull);
         if (want < pieces[npieces - 1].at + pieces[npieces - 1].size) end = want;
     }
@@ -356,23 +398,29 @@ static u64 big_end_wanted(u64 cache) {
 }
 void nx2_game_room_trimmed(u64 end) {
     nx2_spin_lock(&pieces_lock);
-    if (npieces && !pieces[npieces - 1].used && end > pieces[npieces - 1].at && end < pieces[npieces - 1].at + pieces[npieces - 1].size) {
+    // (the heap may end where its last free piece begins, with the spare pages holding all there is: the piece is then no more)
+    if (npieces && !pieces[npieces - 1].spare && !pieces[npieces - 1].used && end >= pieces[npieces - 1].at &&
+        end < pieces[npieces - 1].at + pieces[npieces - 1].size) {
         pieces[npieces - 1].size = end - pieces[npieces - 1].at;
         nx2_big_size = end - (u64)nx2_big_at;
+        if (!pieces[npieces - 1].size) npieces--;
     }
     __atomic_store_n(&pieces_lock, 0, __ATOMIC_RELEASE);
 }
-// what can still be had of it: all that is free, and the largest piece
-static void big_left(u64 *all, u64 *largest) {
+// what can still be had of it: all that is free, and the largest piece (which: 0 of both, 1 of the spare pages alone)
+static void big_left_of(u64 *all, u64 *largest, int which) {
     *all = *largest = 0;
     nx2_spin_lock(&pieces_lock);
-    if (!npieces && nx2_big_size) *all = *largest = nx2_big_size;
+    pieces_begin();
     for (u32 k = 0; k < npieces; k++)
-        if (!pieces[k].used) {
+        if (!pieces[k].used && (!which || pieces[k].spare)) {
             *all += pieces[k].size;
             if (pieces[k].size > *largest) *largest = pieces[k].size;
         }
     __atomic_store_n(&pieces_lock, 0, __ATOMIC_RELEASE);
+}
+static void big_left(u64 *all, u64 *largest) {
+    big_left_of(all, largest, 0);
 }
 
 typedef struct {
@@ -391,7 +439,7 @@ static void ips_log_cb(const char *rel_path, Nx2IpsStatus status, const Nx2IpsRe
 }
 
 // One module, from its file in the NUP: its image in memory (the bss not there), and the row of each table a port has for it.
-static int module_load(unsigned k, const char *name, u64 file, const char *patches_dir) {
+static int module_load(unsigned k, const char *name, u64 file, const char *home) {
     const NupFile f = nup_file(file);
     u8 *nso = nx2_big_alloc(f.size, 0);
     int read = -1;
@@ -416,7 +464,10 @@ static int module_load(unsigned k, const char *name, u64 file, const char *patch
     for (int s = 0; s < 3; s++) mem[s] = r32(nso + 0x10 + s * 0x10 + 4), size[s] = r32(nso + 0x10 + s * 0x10 + 8);
     const u64 image_size = mem[2] + size[2];
     // (a page before it: the loader service is handed the module from there, with a header of the port's in that page; whole.c)
-    u8 *block = nx2_big_alloc(0x1000 + ((image_size + 0xFFF) & ~0xFFFull), 1), *img = block ? block + 0x1000 : NULL;
+    // (In the spare pages when the module can be put in place there, spare.c: then it is never the heap's. Else in the heap, which
+    // is what the loader service maps a module from.)
+    const int in_place = nx2_spare_code_want(0x1000 + ((image_size + 0xFFF) & ~0xFFFull) + ((r32(nso + 0x3C) + 0xFFFull) & ~0xFFFull) + 0x100000);
+    u8 *block = big_alloc(0x1000 + ((image_size + 0xFFF) & ~0xFFFull), 1, !in_place), *img = block ? block + 0x1000 : NULL;
     if (!img || mem[0] || mem[1] < size[0] || mem[2] < mem[1] + size[1]) {
         nx2_log("[game] %s: its parts aren't where a module's are, or there is no memory for its %u KB\n", name, image_size >> 10);
         nx2_big_free(nso);
@@ -456,6 +507,19 @@ static int module_load(unsigned k, const char *name, u64 file, const char *patch
     nx2_big_free(nso);
     char bid_hex[65];
     nx2_ips_format_build_id(build_id, bid_hex);
+    // The folder of changes to the game's code, asked for once, at the first module (the game's main): after the changes made here
+    // by rule (fit.c: a file written now is applied by this start), and exefs_patches unless they were tried and didn't hold.
+    static char patches_at[96];
+    static int patches_asked;
+    if (!patches_asked) {
+        patches_asked = 1;
+        if (bid_hex[0]) nx2_own_patches(name, img, image_size, mem[0] + size[0], bid_hex);
+        char candidate[96];
+        struct stat st;
+        snprintf(candidate, sizeof candidate, "sdmc:%s/%s", home, nx2_patch_folder());
+        if (!stat(candidate, &st) && S_ISDIR(st.st_mode)) strcpy(patches_at, candidate);
+    }
+    const char *patches_dir = patches_at[0] ? patches_at : NULL;
     if (patches_dir && bid_hex[0]) {
         const Nx2IpsSegment segs[3] = {
             {mem[0], size[0]},
@@ -516,7 +580,7 @@ static int module_load(unsigned k, const char *name, u64 file, const char *patch
         }
         memcpy(tmp, img, image_size);
         nx2_big_free(block);
-        block = nx2_big_alloc(need_prefix + aligned_img, 1);
+        block = big_alloc(need_prefix + aligned_img, 1, !in_place);
         if (!block) {
             nx2_log("[game] %s: no memory for %u KB with %u system-call thunks\n", name, (need_prefix + aligned_img) >> 10, (u64)count);
             free(svcs), nx2_big_free(tmp);
@@ -971,7 +1035,8 @@ static void room_said(const char *when) {
     u64 all, largest;
     big_left(&all, &largest);
     nx2_log("[game] the loader's own memory, %s: of the %u MB kept for large pieces %u MB are free, %u MB in one piece; the allocator has %u MB free of %u\n", when,
-            nx2_big_size >> 20, all >> 20, largest >> 20, heapGetFreeSize() >> 20, heapGetTotalSize() >> 20);
+            (nx2_big_size + spare_all) >> 20, all >> 20, largest >> 20, heapGetFreeSize() >> 20, heapGetTotalSize() >> 20);
+    if (spare_all) nx2_log("[game]   (%u MB of that are the process's own spare code pages, which are not the heap's; %u MB the heap's)\n", spare_all >> 20, nx2_big_size >> 20);
 }
 
 static void unpack_one(u32 rom_idx, u32 file) {
@@ -1278,6 +1343,7 @@ static void heaps_read(void) {
     const Rom *best_rom = NULL;
     const Ent *table = NULL;
     int best = -1;
+    char table_name[160] = {0};
     for (u32 ri = 0; ri < rom_count; ri++) {
         const Rom *r = &roms[ri];
         if (!r->dirs || !r->slots) continue;
@@ -1290,12 +1356,18 @@ static void heaps_read(void) {
             memcpy(name, e->name, e->name_len < sizeof name - 1 ? e->name_len : sizeof name - 1);
             if (!strstr(name, ".HeapDef.byml")) continue;
             const int score = (strstr(name, "Ounce") ? 2 : 0) + (strstr(name, "Product") ? 1 : 0);
-            if (score > best) best = score, table = e, best_rom = r;
+            if (score > best) best = score, table = e, best_rom = r, memcpy(table_name, name, sizeof table_name);
         }
     }
     if (!table) return;
     u8 *raw = rom_whole(table), *byml = NULL;
     u64 size = table->size;
+    const u64 raw_sum_size = table->size;
+    u8 raw_keep_free = 0;
+    static u8 raw_copy[1 << 16];  // (as it is packed where it came from: fit.c knows the table by it at the next start)
+    if (raw && raw_sum_size <= sizeof raw_copy) memcpy(raw_copy, raw, raw_sum_size), raw_keep_free = 1;
+    // (the dictionary a packed table names, for a smaller table made for a host with less memory: it is packed the same way)
+    const u64 dict_id = raw && size >= 4 && r32(raw) == 0xFD2FB528u ? ZSTD_getDictID_fromFrame(raw, size) : 0;
     if (raw && size >= 4 && r32(raw) == 0xFD2FB528u) {  // (packed: with one of the game's dictionaries, or with none)
         const Ent *pack = rom_find(best_rom, "Pack/ZsDic.pack.zs");
         if (!pack && best_rom != &roms[0] && roms[0].dirs && roms[0].slots) pack = rom_find(&roms[0], "Pack/ZsDic.pack.zs");
@@ -1315,6 +1387,20 @@ static void heaps_read(void) {
         nx2_big_free(raw);
     } else {
         byml = raw;
+    }
+    // The table, unpacked, is kept in the game's folder (once: a later run may read a table of the game's mods/ in its place):
+    // a smaller one, for a host with less memory than the console the game was made for, is made from it. (2026-12-08)
+    if (byml) {
+        const char *keep = nx2_file("heapdef.byml");
+        struct stat st;
+        int kept = stat(keep, &st) == 0;
+        if (!kept) {
+            FILE *f = fopen(keep, "wb");
+            if (f) kept = fwrite(byml, 1, size, f) == size, fclose(f);
+        }
+        nx2_log("[game] the game's table of heaps: System/HeapSize/%s, %u bytes packed (dictionary %u), %u bytes as a table%s\n", table_name,
+                (u64)table->size, dict_id, size, kept ? "; a copy is in <folder>/heapdef.byml" : "");
+        if (best_rom == &roms[0] && raw_keep_free) nx2_fit_table_is(byml, size, raw_copy, raw_sum_size, table->kind == 2, table_name);
     }
     u32 v = 0, auto_heaps = 0;
     u64 kb = 0, fixed_kb = 0;
@@ -1342,6 +1428,21 @@ static void heaps_read(void) {
                 (u64)fixed_mb, (u64)nx2_game_apart_mb);
     } else
         nx2_log("[game] the game's own table of heaps keeps no address space apart from its heap\n");
+    if (nx2_game_apart_mb) {
+        // (<folder>/heap-less: what the game's first heap was smaller by than what it was told of, measured at an earlier start
+        // (svc.c) or read from its nninitStartup on the PC (nx2-fit/fitheap.py). The table's figure is the address space the
+        // game keeps apart; this is the memory it leaves outside its heap for it, and a game's is 1000 MB less than its table's.)
+        FILE *l = fopen(NX2_F("heap-less"), "rb");
+        if (l) {
+            unsigned mb = 0;
+            if (fscanf(l, "%u", &mb) == 1 && mb >= 64 && mb < nx2_game_apart_mb) {
+                nx2_log("[game] <folder>/heap-less: the game's heap is what it is told of less %u MB, not the %u MB its table keeps apart: told by that\n",
+                        (u64)mb, (u64)nx2_game_apart_mb);
+                nx2_game_apart_mb = mb;
+            }
+            fclose(l);
+        }
+    }
     nx2_big_free(byml);
 }
 
@@ -1361,6 +1462,10 @@ static void setting(const char *key, char *to, u64 room) {
             memcpy(to, line + len + 1, n), to[n] = 0;
         }
     fclose(f);
+}
+
+void nx2_game_setting(const char *key, char *to, u64 room) {  // (for the runtime's other files: volume.c)
+    setting(key, to, room);
 }
 
 // <folder>/readtest: how fast the card gives pieces of the NUP file, measured before the game starts, and of one more file beside
@@ -1423,8 +1528,14 @@ u64 nx2_game_room_end(void) {
     // (It was the room and the largest besides: with the loader's own part a guess of 1024 MB now, that kept 126 MB more from a
     // game than the 384 MB there were before did.)
     u64 cache = 4u << 20;
+    // (Started over a Switch title, the process has some 6900 MB where the game was made for 9100: every MB the loader keeps is one
+    // the game may end for want of. A game ended 10 MB short with 208 MB kept here for its unpacked files; logs, 2026-12-07. The
+    // smaller room, as for a game that maps memory as it runs: files read again are unpacked again.)
+    u64 total = 0;
+    svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    const int lean = nx2_game_apart_mb >= 1024 || (total && total < (8000ull << 20));
     if (packed) {
-        if (nx2_game_apart_mb >= 1024) {
+        if (lean) {
             // A game that maps 1 GB+ of physical memory as it runs needs spare MB returned to the kernel, while keeping
             // max(largest + 16 MB, 48 MB) of unpack room (unpack_one() LRU-evicts older entries cleanly).
             u64 room = largest + (16u << 20);
@@ -1435,16 +1546,29 @@ u64 nx2_game_room_end(void) {
             cache = unpacked_room > largest + (64u << 20) ? unpacked_room : largest + (64u << 20);
         }
         if (cache > all) cache = all;
-        cache += (nx2_game_apart_mb >= 1024 ? 8u : 16u) << 20;
+        cache += (lean ? 8u : 16u) << 20;
+        nx2_log("[game] room kept for the files unpacked as they are read: %u MB (%u files kept packed, %u MB together, the largest %u MB)%s\n", cache >> 20,
+                (u64)packed, all >> 20, largest >> 20, lean ? ", the smaller room" : "");
     }
     // Whole modules' bss (whole.c: nx2_map_modules runs after main.c trims the loader's stretch, so keep room for them here).
     u64 bss_need = 0;
     for (unsigned k = 0; k < nx2_module_count; k++) {
         const Nx2Image *im = &nx2_images[k];
-        if (!im->image) continue;
+        if (!im->image || in_spare((u64)im->image)) continue;  // (one put in place in the spare pages has its bss there)
         const u64 rw_end = (im->image_size + 0xFFFull) & ~0xFFFull;
         const u64 bss_size = (nx2_modules[k].end > rw_end ? nx2_modules[k].end - rw_end : 0) + 0x1000ull;
         bss_need += (bss_size + 0xFFFull) & ~0xFFFull;
+    }
+    // (The files unpacked as they are read have their place in the spare pages where those have it: then none is kept in the heap.
+    // A piece that finds no place there is asked of the heap's stretch, and with none there an older file is let go: unpack_one.)
+    if (spare_all) {
+        u64 free_all = 0, free_largest = 0;
+        big_left_of(&free_all, &free_largest, 1);
+        if (free_largest >= cache + (32u << 20)) {
+            nx2_log("[game] the spare pages have %u MB free (%u MB in one piece): the %u MB of room for files and tables are not kept in the heap\n", free_all >> 20,
+                    free_largest >> 20, cache >> 20);
+            cache = 0;
+        }
     }
     return big_end_wanted(bss_need + cache);
 }
@@ -1622,18 +1746,11 @@ int nx2_game_open(const char *path) {
     else
         nx2_log("[game] %s: the game %s, of %u package(s); its folder is sdmc:%s\n", path, nx2_game_id, (u64)count, home);
 
-    char patches_dir[96] = "";
-    {
-        char candidate[96];
-        struct stat st;
-        snprintf(candidate, sizeof candidate, "sdmc:%s/exefs_patches", home);
-        if (!stat(candidate, &st) && S_ISDIR(st.st_mode)) strcpy(patches_dir, candidate);
-    }
     static const char *const order[] = {"main", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "subsdk4", "subsdk5", "subsdk6", "subsdk7", "subsdk8", "subsdk9", "sdk"};
     for (u32 k = 0; k < sizeof order / sizeof *order; k++) {
         const s64 file = nup_find(with_code.exefs, order[k]);
         if (file < 0) continue;
-        if (nx2_module_count >= MODULES || module_load(nx2_module_count, order[k], (u64)file, patches_dir[0] ? patches_dir : NULL)) return -1;
+        if (nx2_module_count >= MODULES || module_load(nx2_module_count, order[k], (u64)file, home)) return -1;
         nx2_module_count++;
     }
     nx2_whole = (int)nx2_module_count;
@@ -1738,6 +1855,11 @@ int nx2_game_open(const char *path) {
         if (mods_off || !strcmp(said, "off")) nx2_mods_code[0] = 0;
         else snprintf(nx2_mods_code, sizeof nx2_mods_code, "sdmc:%s/Code", folder);
         roms[0].replaced = roms[0].added = 0;
+        {  // (fit.c, before the folder is read: a table of heaps the last run left is put in it, or one that didn't hold taken back)
+            static char named[FS_MAX_PATH + 16];
+            snprintf(named, sizeof named, "sdmc:%s", folder);
+            nx2_fit_start(named, mods_off);
+        }
         if (mods_off) nx2_log("[mods] game.cfg says mods=off: the game's own files alone, and no code of a mod\n");
         else if (!strcmp(said, "off")) nx2_log("[mods] game.cfg says hooks=off: no code of a mod is loaded\n");
         if (!mods_off && !lay_card(&roms[0], fsdevGetDeviceFileSystem("sdmc"), folder, 0, 0))
@@ -1866,6 +1988,16 @@ int nx2_game_open(const char *path) {
         char learn[8];
         setting("memory_learn", learn, sizeof learn);
         nx2_told_learn = !strcmp(learn, "on");
+    }
+    {  // game.cfg's "lazy": on, the game's heap is mapped as it is touched (lazy.c); "lazy_chunk_kib", the size of a chunk
+        char lazy[8], kib[8];
+        setting("lazy", lazy, sizeof lazy);
+        setting("lazy_chunk_kib", kib, sizeof kib);
+        FILE *f = fopen(NX2_F("lazy"), "rb");  // (or <folder>/lazy, empty will do)
+        if (f) fclose(f);
+        nx2_lazy_want = !strcmp(lazy, "on") || f;
+        if (kib[0]) nx2_lazy_chunk_kib = (u32)strtoul(kib, NULL, 10);
+        if (nx2_lazy_want) nx2_log("[game] lazy memory is asked for (%s), in chunks of %u KB\n", f ? "<folder>/lazy" : "game.cfg", (u64)nx2_lazy_chunk_kib);
     }
     if (!nx2_game_cfg_mb && nx2_told_learn) {  // (<folder>/told-learned: what an earlier start, which stood still with less, left for this one)
         FILE *l = fopen(NX2_F("told-learned"), "rb");

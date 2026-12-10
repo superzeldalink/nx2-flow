@@ -218,6 +218,26 @@ static void writer_main(void *arg) {
         if (due) looked = tick, mode_said();
 #endif
         flush();
+#ifdef NX2_LOADER
+        {  // (<folder>/heap-less: what the game's first heap was smaller by than what it was told of; svc.c measured it, on a thread
+            // of the game's, which has no C library to write a file with. game.c reads it at the next start.)
+            extern volatile u32 nx2_heap_less_mb, nx2_heap_less_written;
+            const u32 less = nx2_heap_less_mb;
+            if (less && !nx2_heap_less_written) {
+                FILE *f = fopen(NX2_F("heap-less"), "w");
+                if (f) fprintf(f, "%u", (unsigned)less), fclose(f);
+                nx2_heap_less_written = 1;
+            }
+            // (<folder>/heap-first: the same figure, written whatever the game's table says: fit.c's rule of the first table reads it)
+            extern volatile u32 nx2_heap_first_mb, nx2_heap_first_written;
+            const u32 first = nx2_heap_first_mb;
+            if (first && !nx2_heap_first_written) {
+                FILE *f = fopen(NX2_F("heap-first"), "w");
+                if (f) fprintf(f, "%u", (unsigned)first), fclose(f);
+                nx2_heap_first_written = 1;
+            }
+        }
+#endif
         if (crash_now) {
             crash_file(crash_why, NULL, NX2_F("log.txt"));
             remove(NX2_F("running"));

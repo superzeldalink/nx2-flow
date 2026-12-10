@@ -56,7 +56,9 @@ int nx2_map_modules(void) {
         // (the game loader unpacked the module where it is to be mapped from, a page after the start of memory of its own, so that
         // it is never in memory twice: game.c's module_load. Its bss comes from that same stretch too: a module's bss can be larger
         // than the host library's 128 MB heap.)
-        u8 *nro = (u8 *)im->image - shift, *bss = nx2_big_alloc(bss_size, 1);
+        // (A module read into the process's own spare code pages is put in place there, further down: no bss of the heap's.)
+        const int in_place = nx2_spare_has(im->image);
+        u8 *nro = (u8 *)im->image - shift, *bss = in_place ? nro : nx2_big_alloc_heap(bss_size, 1);
         if (!bss) bss = aligned_alloc(page, bss_size);
 #else
         u8 *nro = aligned_alloc(page, nro_size), *bss = aligned_alloc(page, bss_size);
@@ -70,7 +72,10 @@ int nx2_map_modules(void) {
         memcpy(nro + shift, im->image, im->image_size);
 #endif
         memset(nro + shift + im->image_size, 0, rw_end - im->image_size);
-        memset(bss, 0, bss_size);
+#ifdef NX2_LOADER
+        if (!in_place)
+#endif
+            memset(bss, 0, bss_size);
         // the first page: what the SDK reads to find the module's headers, the NRO's header, the thunks
         u32 *w = (u32 *)nro;
         const u32 *first = (const u32 *)im->image;
@@ -132,6 +137,29 @@ int nx2_map_modules(void) {
             nx2_log("[load] %s: %u of its %u system calls are further into its code than a branch reaches: their thunks are after the code\n", m->name,
                     (u64)far_count, (u64)im->nsvcs);
         }
+#ifdef NX2_LOADER
+        if (in_place) {
+            // Put in place, as the console's loader puts a program's module: the image as it is here written into pages of the
+            // process's own code, its parts given the access they have on the console, the bss after it (spare.c). What it was
+            // read into is the loader's again.
+            nx2_log("[load] %s: to be put in place in the process's own spare code pages: an image of %u KB (now at %p), %u KB of bss\n", m->name, nro_size >> 10,
+                    (u64)nro, bss_size >> 10);
+            nx2_log_flush();
+            u64 placed = 0;
+            if (nx2_spare_place(nro, nro_size, shift + im->ro_off, shift + m->data_off, bss_size, &placed)) {
+                nx2_log("[load] %s: it couldn't be put in place (the lines above say why)\n", m->name);
+                nx2_log_flush();
+                return -1;
+            }
+            m->text = (u8 *)placed + shift, m->data = m->text + m->data_off;
+            nx2_images[k].image = m->text;
+            nx2_big_free(nro);
+            nx2_log("[load] %s: whole, in place at %p (its image at %p): code %x bytes, read-only data from %x, data from %x, bss from %x, ends at %x; %u system calls\n",
+                    m->name, (u64)m->text, placed, im->ro_off, im->ro_off, m->data_off, rw_end, m->end, (u64)im->nsvcs);
+            nx2_log_flush();
+            continue;
+        }
+#endif
         nx2_log("[load] %s: to be mapped whole by the loader service: an image of %u KB at %p, %u KB of bss at %p\n", m->name, nro_size >> 10, (u64)nro, bss_size >> 10,
                 (u64)bss);
         nx2_log_flush();
