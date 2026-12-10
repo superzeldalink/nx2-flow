@@ -120,6 +120,31 @@ constexpr int kSheetSdSaves = 150;  // (the game's saves straight on the card, o
 constexpr int kSheetStandin = 151;  // (the service stand-in module, put in the game's code or not)
 constexpr int kSheetNotice = 153;   // (what the game loader changed by itself: <folder>/notice.txt, when it is there)
 constexpr int kSheetGpu = 152;      // (graphics memory, main.npdm's word 0x10: the game's own, or forced; LayeredFS)
+constexpr int kSheetLanguage = 154; // (the language the game loader tells the game to run in: game.cfg's "language")
+// (the codes are the console's own, nn::settings::LanguageCode; the first is what a game is told when game.cfg names none)
+struct LanguageChoice {
+    const char* code;
+    const char* name;
+};
+constexpr LanguageChoice kLanguages[] = {
+    {"", "English"},
+    {"console", "The console's own"},
+    {"ja", "Japanese"},
+    {"en-GB", "English (UK)"},
+    {"fr", "French"},
+    {"fr-CA", "French (Canada)"},
+    {"de", "German"},
+    {"it", "Italian"},
+    {"es", "Spanish"},
+    {"es-419", "Spanish (Latin America)"},
+    {"nl", "Dutch"},
+    {"pt", "Portuguese"},
+    {"pt-BR", "Portuguese (Brazil)"},
+    {"ru", "Russian"},
+    {"ko", "Korean"},
+    {"zh-Hans", "Chinese (Simplified)"},
+    {"zh-Hant", "Chinese (Traditional)"},
+};
 // (Graphics memory, forced: the numbers offered, in MB; 0 the game's own)
 constexpr int kGpuChoices[] = {0, 32, 48, 64, 96, 128, 192, 256, 384, 512};
 int GpuForced(const std::string& said) {
@@ -3235,6 +3260,23 @@ std::vector<App::Row> App::SheetRows() {
         }
     }
     if (!sheet_layered) {
+        // (the language the game runs in, after its saved data: the game loader tells the game this one, whatever the console's)
+        {
+            const std::string code = Value(game_cfg, "language");
+            std::string name = code.empty() || code == "en-US" ? "English" : code;
+            for (const LanguageChoice& choice : kLanguages) {
+                if (code == choice.code) {
+                    name = choice.name;
+                }
+            }
+            Row language{"Language", name,
+                         "Game loader only. The language the game is told to run in, whatever the console is set to (a console set to "
+                         "Japanese starts every game in Japanese otherwise). The console's own: what the console answers.",
+                         true};
+            language.id = kSheetLanguage;
+            auto at_saves = std::find_if(rows.begin(), rows.end(), [](const Row& r) { return r.id == kSheetSaves; });
+            rows.insert(at_saves == rows.end() ? rows.end() : at_saves + 1, std::move(language));
+        }
         // (first of all: they decide how the game starts through LayeredFS)
         rows.insert(rows.begin(), {standin_row, sd_saves});
         if (Exists(folder + "/notice.txt")) {
@@ -3406,6 +3448,27 @@ void App::ChangeSheet(int row, int dir, bool press) {
     }
     const std::string folder = game->Folder();
     switch (row) {
+    case kSheetLanguage: {
+        constexpr int n = static_cast<int>(sizeof kLanguages / sizeof *kLanguages);
+        std::string now = Value(game_cfg, "language");
+        if (now == "en-US") {
+            now.clear();
+        }
+        int at = 0;
+        for (int k = 0; k < n; ++k) {
+            if (now == kLanguages[k].code) {
+                at = k;
+            }
+        }
+        const char* to = kLanguages[(at + (dir < 0 ? n - 1 : 1)) % n].code;
+        if (*to) {
+            game_cfg["language"] = to;
+        } else {
+            game_cfg.erase("language");
+        }
+        WriteGameCfg();
+        break;
+    }
     case kSheetLog: {
         const std::string file = folder + "/debug";
         if (Exists(file)) {

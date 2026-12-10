@@ -152,6 +152,7 @@ Written by the menu, read by the loader. A key that is absent or empty means the
 | `hooks` | `off`: the mod set's code (`Code/*.nxh`, below) is not loaded; its files still are | on |
 | `save` | the slot of saved data to use: the name of a folder under `saves/` | `save/` (the slot "default") |
 | `memory` | MB the game is told of (2048 to 8992). **Advanced** | decided by the loader |
+| `language` | game loader: the language the game is told to run in, a code as the console's own are (`en-US`, `ja`, `fr`, `de`, `it`, `es`, `ko`, `nl`, `pt`, `ru`, `zh-Hans`, `zh-Hant`, `en-GB`, `fr-CA`, `es-419`, `pt-BR`); `console`: what the console answers (its own language, among those of the title the menu was opened over). The menu: a game's options, "Language" | `en-US` |
 | `volume` | game loader: a percentage (25 to 800) by which what the game plays is made louder or quieter; above 100 the loudest moments can distort. **Advanced** ("Volume boost") | 100 |
 | `room` | MB the loader keeps for itself while it opens the game (128 to 2048); what the game turns out not to need of it is given back to the game. **Advanced** | 1024 |
 | `modules` | `whole`: no module is merged with another; `merge`: all that may be are. **Advanced**, by hand: the menu has no row for it | merged only when the game needs the places |

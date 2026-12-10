@@ -41,6 +41,8 @@ static u32 (*r_append)(void *, void *);
 static void *(*r_buffer)(const void *);
 static u64 (*r_buffer_size)(const void *);
 static int (*r_format)(const void *);
+static int (*r_out_channels)(const void *), (*r_out_rate)(const void *);
+static u64 (*r_buffer_room)(const void *);
 
 static u32 percent = 100;
 static float gain(void) {
@@ -147,9 +149,45 @@ static float w_get_mix(const void *mix) {  // (the game's own figure back, shoul
     const float v = r_get_mix(mix);
     return percent != 100 ? v / gain() : v;
 }
-// An AudioOut's samples, as the game hands each buffer over: 16-bit ones are made louder here, each held to what 16 bits take.
+// An AudioOut's samples, as the game hands each buffer over. The first few are said in the log as they are: what the console's
+// output is (rate, channels, format, as the service answered when it was opened), where the game's samples lie (the kind of
+// memory, for the service reads them there itself) and what they look like. (A game made with Unity was heard as noise through an
+// AudioOut, 2026-12-10: whether it mixes other channels or another format than the output has is read from these lines.)
+static void append_said(void *out, void *buffer) {
+    static int said;
+    const int nth = __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED);
+    // (the first three, and three more once the game has been playing a while: the first are often silence)
+    if (!(nth < 3 || (nth >= 600 && nth < 603))) return;
+    const s16 *s = r_buffer ? r_buffer(buffer) : NULL;
+    const u64 size = r_buffer_size ? r_buffer_size(buffer) : 0, room = r_buffer_room ? r_buffer_room(buffer) : 0;
+    MemoryInfo info = {0};
+    u32 page = 0;
+    const u32 rc = s ? svcQueryMemory(&info, &page, (u64)s) : 1;
+    nx2_log("[audio] AudioOut buffer %d: the output is %d Hz, %d channels, format %d (2 is 16-bit); %u bytes of samples (room %u) at %p: "
+            "memory of type %x, attribute %x, access %x (answer %x)\n",
+            (s64)nth, (s64)(r_out_rate ? r_out_rate(out) : -1), (s64)(r_out_channels ? r_out_channels(out) : -1), (s64)r_format(out), size, room, s,
+            (u64)info.type, (u64)info.attr, (u64)info.perm, (u64)rc);
+    if (!s || rc || !(info.perm & Perm_R) || size < 64) return;
+    const u64 n = size / 2;
+    u64 nonzero_a = 0, nonzero_b = 0;
+    s32 peak = 0;
+    for (u64 k = 0; k < n; k++) {
+        const s32 v = s[k] < 0 ? -s[k] : s[k];
+        if (v > peak) peak = v;
+        if (s[k]) *(k < n / 2 ? &nonzero_a : &nonzero_b) += 1;
+    }
+    nx2_log("[audio]   as 16-bit: %u of the first half's %u are not zero, %u of the second half's; the largest %u\n", nonzero_a, n / 2, nonzero_b, (u64)peak);
+    for (int part = 0; part < 2; part++) {
+        const s16 *p = s + (part ? (n / 2) & ~1ull : 0);
+        nx2_log("[audio]   %s: %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", part ? "from its middle" : "its first", (s64)p[0], (s64)p[1], (s64)p[2],
+                (s64)p[3], (s64)p[4], (s64)p[5], (s64)p[6], (s64)p[7], (s64)p[8], (s64)p[9], (s64)p[10], (s64)p[11], (s64)p[12], (s64)p[13], (s64)p[14],
+                (s64)p[15]);
+    }
+}
+// 16-bit samples are made louder here when a volume is asked for, each held to what 16 bits take.
 static u32 w_append(void *out, void *buffer) {
-    if (r_format(out) == 2) {  // (PcmInt16)
+    append_said(out, buffer);
+    if (percent != 100 && r_format(out) == 2) {  // (PcmInt16)
         s16 *s = r_buffer(buffer);
         const u64 n = r_buffer_size(buffer) / 2;
         const s32 g = (s32)(percent * 256 / 100);
@@ -207,8 +245,8 @@ void *nx2_volume_override(const char *name) {
         if (!r_set_mix) r_set_mix = (void (*)(void *, float))nx2_symbol("_ZN2nn5audio17SetFinalMixVolumeEPNS0_12FinalMixTypeEf");
         return table[k].mine;
     }
-    // (an AudioOut's samples: only when a volume is asked for, and the output is the SDK's own, not the silent one of audio2.c)
-    if (percent != 100 && !strcmp(name, "_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE")) {
+    // (an AudioOut's samples: when the output is the SDK's own, not the silent one of audio2.c)
+    if (!strcmp(name, "_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE")) {
         FILE *silent = fopen(NX2_F("silentaudio"), "rb");  // (gl2.c: then the output is the silent one)
         if (silent) {
             fclose(silent);
@@ -218,6 +256,9 @@ void *nx2_volume_override(const char *name) {
         r_buffer = (void *(*)(const void *))nx2_symbol("_ZN2nn5audio28GetAudioOutBufferDataPointerEPKNS0_14AudioOutBufferE");
         r_buffer_size = (u64 (*)(const void *))nx2_symbol("_ZN2nn5audio25GetAudioOutBufferDataSizeEPKNS0_14AudioOutBufferE");
         r_format = (int (*)(const void *))nx2_symbol("_ZN2nn5audio23GetAudioOutSampleFormatEPKNS0_8AudioOutE");
+        r_out_channels = (int (*)(const void *))nx2_symbol("_ZN2nn5audio23GetAudioOutChannelCountEPKNS0_8AudioOutE");
+        r_out_rate = (int (*)(const void *))nx2_symbol("_ZN2nn5audio21GetAudioOutSampleRateEPKNS0_8AudioOutE");
+        r_buffer_room = (u64 (*)(const void *))nx2_symbol("_ZN2nn5audio27GetAudioOutBufferBufferSizeEPKNS0_14AudioOutBufferE");
         if (r_append && r_buffer && r_buffer_size && r_format) return w_append;
     }
     return NULL;

@@ -843,6 +843,11 @@ void *nx2_override(const char *name) {
             void *volume = nx2_volume_override(name);
             if (volume) return volume;
         }
+        {  // (language.c: the language the game is told to run in, game.cfg's "language")
+            extern void *nx2_language_override(const char *name);
+            void *language = nx2_language_override(name);
+            if (language) return language;
+        }
 #endif
 #ifdef NX2_GAME_MB
         if (!strcmp(name, "_ZN2nn2fs18CreateCacheStorageEill") && nx2_has_sd_save_fs())

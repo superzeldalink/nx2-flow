@@ -872,6 +872,11 @@ int main(int argc, char** argv) {
     own.Act("select:0400f00000001000", 60);
     own.Act("options");
     own.Shot("90-options-automatic-note");
+    own.ToRow("Language", 10);
+    own.Shot("95-options-language");
+    own.Press(Key('R'), 2, 10);
+    own.Shot("96-options-language-changed");
+    own.Press(Key('L'), 2, 10);
     own.ToRow("Automatic changes", 10);
     own.Press(Key('a'), 30);
     own.Shot("91-automatic-note-read");

@@ -47,7 +47,8 @@ loader itself when the game stops starting with it. Every such step is written t
 `../docs/wiki/Automatic-changes.md` has the whole of it, and how to turn it off (`noauto`, `nofit`).
 
 `runtime/volume.c`: what a game asks of the console's sound output is logged (`[audio]`), and game.cfg's `volume` is applied
-to what it plays.
+to what it plays. `runtime/language.c`: the game is told to run in game.cfg's `language` (English when it names none), not
+in what the console answers for the title it was started over.
 
 ## Building
 

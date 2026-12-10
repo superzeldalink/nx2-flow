@@ -44,6 +44,12 @@ All of these are empty files in the game's folder (`/nx2-flow/<title id>/`):
 | `patch-off` | written by the loader: `exefs_patches` is left out. Delete it to have them tried again |
 | `fit-state.txt` | written by the loader: delete it when it says `reverted` to let a table be fitted again |
 
+## Language
+
+A game's options > **Language** (game.cfg's `language`). A game asks the console which language to run in, and the console
+answers for the title the menu was opened over: on a console set to Japanese every game started in Japanese. The loader
+tells the game the language chosen here instead: English unless you change it. "The console's own" leaves the console's answer.
+
 ## Volume boost
 
 Advanced options > **Volume boost** (game.cfg's `volume`, a percentage; off = 100). A Switch 2 game started over a Switch
