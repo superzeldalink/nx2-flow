@@ -32,6 +32,22 @@ card and how the two programs talk.
 - **The host game matters**, as for a port: the memory for graphics, the system resource and the services a program may use are
   those of the game the homebrew menu was started over. A service a game can run without is stood in for; the log says so.
 - Tried with kaiHEN 20261117.1 only.
+- **Lazy memory** (`lazy=on` in `game.cfg`; experimental): the game's heap is mapped a chunk at a time, as it is touched
+  (`runtime/lazy.c`, `runtime/lazy_entry.s`; ported from Ounce2NX's, MIT). It needs faults handed to the program, which a retail
+  kernel doesn't do: run on a Switch 2 with kaiHEN (system 20.0.0, 2026-12-07) its self-test ended the program, and it leaves
+  itself off after that (`<folder>/lazy-test`). See `../docs/wiki/Compatibility-and-LayeredFS.md`.
+
+## What it changes by itself
+
+A game made for a console with more memory than the process has, or for a service the title it is started over isn't given, is
+helped along without a PC: the loader measures the game's heaps and fits its table of heaps when a run was short of memory
+(`runtime/heaps.c`, `runtime/fit.c`), makes a first table by rule for a game that can't start with its own, and writes known
+changes to a Unity game's code as patch files (`fit.c`, `nx2_own_patches`). Each is tried, and taken back or left out by the
+loader itself when the game stops starting with it. Every such step is written to `<folder>/notice.txt`, which the menu shows.
+`../docs/wiki/Automatic-changes.md` has the whole of it, and how to turn it off (`noauto`, `nofit`).
+
+`runtime/volume.c`: what a game asks of the console's sound output is logged (`[audio]`), and game.cfg's `volume` is applied
+to what it plays.
 
 ## Building
 

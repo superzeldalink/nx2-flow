@@ -1,0 +1,54 @@
+# Automatic changes (game loader)
+
+The game loader changes a few things by itself so that a game can run in less memory than its own console gives it, or
+without a service the title it was started over doesn't have. Each change is **tried first** and **taken back by the loader
+itself** if the game stops starting with it. Whenever the loader makes a change, takes one back or leaves one out, it writes
+what it did and why into `notice.txt` in the game's folder, and the menu shows it.
+
+Nothing here applies to a start through LayeredFS.
+
+## Where you see it
+
+- **A game's options** (Y on the shelf): when there is a note, the first row is **Automatic changes — Read (A)**, with the
+  focus on it. A opens the note; X in there clears it (the note only; nothing is undone or redone by that).
+- **Advanced options > Automatic changes** shows the state: `On` or `Off`, and `patches left out` / `table taken back` when
+  something was switched off.
+  - Left/Right: whether the loader makes new changes at all (`Off` puts an empty file `noauto` in the game's folder).
+  - X: try again what was left out or taken back, and clear the note.
+- The log (`log.txt`) has the same lines, marked `[notice]`, `[fit]` and `[patch]`.
+
+## What the loader does by itself
+
+| What | When | How it is tried | What happens if it fails |
+|---|---|---|---|
+| **A smaller table of heaps, fitted** (`mods/System/HeapSize/…HeapDef.byml.zs`, and `told`) | a run was refused a mapping (short of memory beside its heap) and the game's heaps were measured | the next start puts it in place; it has held when a run with it has gone on 20 s longer than the measured one (3 minutes at most; 2 minutes for a game whose heaps can't be read) | the game ends itself before that with no mapping refused, or three starts don't get there: the next start puts the table before back (`fit-state.txt` says `reverted`) and fits no more |
+| **The first table, by rule** | a game with a table of heaps made for its console's memory was started once here (that start measures: `heap-first`, `told-last`, `table-own.byml`) and has no table or `told` put there by hand | as above | as above: the table is removed again |
+| **Changes to a Unity game's code** (`exefs_patches/audio-nx-output/`, `exefs_patches/video-unscaled-clock/`) | at the first start of a game that has the code they are for | `patch-trial` counts the starts; they have held after 90 seconds of a run | the game ends itself in its first 90 s with no mapping refused, or three starts don't reach 90 s: the next start leaves `exefs_patches` out (`patch-off`) and takes `exefs_patches-fallback/` in its place, if it is there |
+| **Patch files you put there with `patch-trial` beside them** (as `nx2-fit/prepare.py` does for ones not yet proven on a console) | every start while `patch-trial` is there | the same | the same |
+
+A game that ends itself *after* a mapping was refused is short of memory, which is not a table's or a patch's doing: nothing is
+taken back for that.
+
+Patch files that are **changed** after they were left out are not the ones that failed: the loader notices (it keeps a sum of
+the folder in `patch-off`) and tries the new ones by itself.
+
+## Turning things off by hand
+
+All of these are empty files in the game's folder (`/nx2-flow/<title id>/`):
+
+| File | Effect |
+|---|---|
+| `noauto` | no change is made by rule (no first table, no Unity patches). The fit of a measured table stays on |
+| `nofit` | no table of heaps is put in place or taken back |
+| `noheaps` | the game's heaps are not measured, so nothing is fitted either |
+| `patch-off` | written by the loader: `exefs_patches` is left out. Delete it to have them tried again |
+| `fit-state.txt` | written by the loader: delete it when it says `reverted` to let a table be fitted again |
+
+## Volume boost
+
+Advanced options > **Volume boost** (game.cfg's `volume`, a percentage; off = 100). A Switch 2 game started over a Switch
+title was reported to play quietly. The loader multiplies the volume of the game's final mix (and the samples of a game that
+mixes its own sound) by this. Above 100 % the loudest moments can distort: it is a remedy, off unless you set it.
+
+Whatever the setting, the log now has `[audio]` lines with what the game asks of the console's sound (device names, channels,
+volumes, the "auto tune" mode): send the log if a game is too quiet.

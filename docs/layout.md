@@ -152,6 +152,7 @@ Written by the menu, read by the loader. A key that is absent or empty means the
 | `hooks` | `off`: the mod set's code (`Code/*.nxh`, below) is not loaded; its files still are | on |
 | `save` | the slot of saved data to use: the name of a folder under `saves/` | `save/` (the slot "default") |
 | `memory` | MB the game is told of (2048 to 8992). **Advanced** | decided by the loader |
+| `volume` | game loader: a percentage (25 to 800) by which what the game plays is made louder or quieter; above 100 the loudest moments can distort. **Advanced** ("Volume boost") | 100 |
 | `room` | MB the loader keeps for itself while it opens the game (128 to 2048); what the game turns out not to need of it is given back to the game. **Advanced** | 1024 |
 | `modules` | `whole`: no module is merged with another; `merge`: all that may be are. **Advanced**, by hand: the menu has no row for it | merged only when the game needs the places |
 | `dlc` | `off`: the add-on content the NUP file holds is not given to the game. By hand: the menu has no row for it | given |
@@ -168,6 +169,26 @@ The detailed log is not a key: it is the file `debug` in the game's folder.
 
 A slot's name, as the menu makes them: letters, digits, spaces, `-`, `_` and `.`, at most 32 characters, never `default` (that
 is `save/`). A `save` that names a folder that isn't there is the loader's to make.
+
+## What the game loader keeps in a game's folder
+
+Besides `game.cfg`, `log.txt` and `crash.txt`, the game loader reads and writes these in `/nx2-flow/<title id>/`. All are small;
+`docs/wiki/Automatic-changes.md` says what the loader does with them.
+
+| File | Written by | What it is |
+|---|---|---|
+| `notice.txt` | loader | what the loader changed by itself, took back or left out, and why; the menu shows it (a game's options, "Automatic changes") |
+| `noauto`, `nofit`, `noheaps` | you (the menu writes `noauto`) | empty files: no change by rule / no table put in place or taken back / no heaps measured |
+| `told` | you, or the loader with a fitted table | MB the game is told of, whatever there is |
+| `told-last` | loader | `mb=`, `from=`, `given=`: what the last start told the game, why, and the memory the process had for it |
+| `heap-less`, `heap-first` | loader | MB the game's first heap was smaller than what it was told of (`heap-less` only when that differs from its table's figure) |
+| `table-own.byml`, `table-own.txt` | loader | the game's own table of heaps, unpacked, and its name and sum |
+| `heaps.txt`, `heaps.prev.txt` | loader | the game's heaps as measured during a run |
+| `fit-next.zs`, `fit-next.txt` | loader (or `nx2-fit`) | a table of heaps for the next start, and the figures it was made from |
+| `fit-state.txt`, `fit-before.zs`, `fit-applied.txt`, `fit-died` | loader | a fitted table's trial: its state (`trying`, `held`, `reverted`), the table before it, what was applied |
+| `exefs_patches/`, `exefs_patches-fallback/` | you, `nx2-fit`, or the loader by rule | `.ips` files named by the module's build id, in the folder or one level below |
+| `patch-trial`, `patch-died`, `patch-off` | loader (`patch-trial` also by `nx2-fit`) | the trial of `exefs_patches`: starts so far; the game ended itself with them; they are left out (with why, and a sum of the folder) |
+| `allocs`, `allocs.txt` | you / loader | with `allocs` there, every large piece a game takes from its heaps is written to `allocs.txt` (one game's heaps only: see the loader's `allocs.c`) |
 
 ## Starting a game
 

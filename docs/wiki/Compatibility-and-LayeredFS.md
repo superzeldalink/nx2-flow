@@ -44,6 +44,33 @@ graphics, its system resource and the services it may open.
   as easily keep it from starting. Removing the key puts it back to automatic.
 - **Only NUP files.** Switch games (NSP, XCI) and game folders don't start with the loader.
 
+### Lazy memory (experimental, untested on a console)
+
+A game's options (Y) > Advanced > **Lazy memory**, or `lazy=on` in `game.cfg` (or an empty file `/nx2-flow/<title id>/lazy`).
+Off by default.
+
+A Switch 2 game asks for its heap in one piece, sized by the memory it is told of, and a heap is real memory from that moment.
+With lazy memory the game is told of `memory` from `game.cfg`, or 8992 MB, and gets a heap of that size at once, but real memory is
+used only for the pages it touches: each 64 KB chunk is mapped the first time the game reads or writes it. It is meant for a host
+with less memory than the game was made for, such as a Switch title, which has about a third of a Switch 2 title's. A game that
+touches more than the host has still runs out.
+
+- **It needs a host with a system resource.** Mapping memory as the game runs (MapPhysicalMemory) is refused without one. The log
+  says how much the host has.
+- **A self-test runs before the game starts.** It maps a chunk, makes a fault on purpose and checks that the thread is resumed with
+  every register as it was. If the log ends at "a fault is made on purpose", this console can't resume a fault, and the start
+  fails. The loader leaves `/nx2-flow/<title id>/lazy-test`, and lazy memory stays off after that (the menu shows "self-test
+  failed"). **X** on the row clears it.
+- Memory the kernel or the graphics driver is handed (a system call's arguments, the buffers of a service request, an NVN memory
+  pool) is mapped first, since the kernel answers unmapped memory there with an error instead of a fault. A pointer *inside* a
+  request's data (some graphics and audio requests) is not followed. If a service fails only with lazy memory on, that is the
+  likely cause.
+- `lazy_chunk_kib` in `game.cfg` changes the chunk size (4 to 2048 KB, a power of two). Larger chunks mean fewer faults but more
+  memory used for each touch.
+- The log has a `[lazy]` line about every 30 seconds and one at the end: memory mapped, faults, and maps refused.
+
+Ported from Ounce2NX's lazy memory (MIT), without its reclaim of all-zero pages.
+
 ### The file check
 
 A game's options (Y), then X, checks a NUP file: that it is a NUP container, that it is all there (every part, nothing cut

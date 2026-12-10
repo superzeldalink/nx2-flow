@@ -75,6 +75,7 @@ WiiFlow, and starts them.
 | [Style layout.js](Style-layout-js.md) | The JavaScript that places the games in a style. |
 | [Style models](Style-models.md) | 3D models (boxes or OBJ files) in place of cases. |
 | [Compatibility and LayeredFS](Compatibility-and-LayeredFS.md) | How a game runs in place of another title, and what can go wrong. |
+| [Automatic changes](Automatic-changes.md) | What the game loader changes by itself, how it tells you, and how to turn it off. |
 | [FAQ](FAQ.md) | Common questions and problems. |
 
 ## Help and reports
