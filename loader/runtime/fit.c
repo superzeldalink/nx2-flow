@@ -592,7 +592,7 @@ void nx2_fit_start(const char *folder, int off) {
         !(v = line_of(next, "zs")) || sscanf(v, "%llu %llx", &zs_size, &zs_sum) != 2 || !(v = line_of(next, "over")) ||
         sscanf(v, "%u %llu %llx", &was_over, &was_size, &was_sum) != 3 || !(v = line_of(next, "told-was")) || sscanf(v, "%u %u", &told_was, &told_from) != 2 ||
         !(v = line_of(next, "looks")) || sscanf(v, "%u", &looks) != 1 || zn <= 0 || (unsigned long long)zn != zs_size || sum_of(zs, (u64)zn) != zs_sum ||
-        told < 512 || told >= told_was) {
+        told < 512 || told > told_was) {  // (the same figure: a table made on a PC that moves memory between heaps. 2026-12-10: one was refused here)
         nx2_log("[fit] the table of heaps the last run left doesn't hold together (fit-next.txt, fit-next.zs): not put in place\n");
         return;
     }

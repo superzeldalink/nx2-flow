@@ -154,34 +154,79 @@ static float w_get_mix(const void *mix) {  // (the game's own figure back, shoul
 // memory, for the service reads them there itself) and what they look like. (A game made with Unity was heard as noise through an
 // AudioOut, 2026-12-10: whether it mixes other channels or another format than the output has is read from these lines.)
 static void append_said(void *out, void *buffer) {
-    static int said;
+    static int said, loud, loud_said;
     const int nth = __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED);
-    // (the first three, and three more once the game has been playing a while: the first are often silence)
-    if (!(nth < 3 || (nth >= 600 && nth < 603))) return;
+    // (the first three as they come, which are often silence; then the first three that are not silent, and three more once 400 of
+    // those have gone by. 2026-12-10: the six said by their number alone were all zeros, and told nothing about the noise heard)
+    if (nth >= 3 && __atomic_load_n(&loud_said, __ATOMIC_RELAXED) >= 6) return;
     const s16 *s = r_buffer ? r_buffer(buffer) : NULL;
     const u64 size = r_buffer_size ? r_buffer_size(buffer) : 0, room = r_buffer_room ? r_buffer_room(buffer) : 0;
+    int nth_loud = -1;
+    if (nth >= 3) {
+        if (!s || size < 64 || size > (1u << 20)) return;
+        u64 some = 0;
+        for (u64 k = 0; k < size / 2 && some < 64; k++) some += s[k] != 0;
+        if (some < 64) return;
+        nth_loud = __atomic_fetch_add(&loud, 1, __ATOMIC_RELAXED);
+        if (!(nth_loud < 3 || (nth_loud >= 400 && nth_loud < 403))) return;
+        __atomic_fetch_add(&loud_said, 1, __ATOMIC_RELAXED);
+    }
     MemoryInfo info = {0};
     u32 page = 0;
     const u32 rc = s ? svcQueryMemory(&info, &page, (u64)s) : 1;
-    nx2_log("[audio] AudioOut buffer %d: the output is %d Hz, %d channels, format %d (2 is 16-bit); %u bytes of samples (room %u) at %p: "
+    nx2_log("[audio] AudioOut buffer %d%s: the output is %d Hz, %d channels, format %d (2 is 16-bit); %u bytes of samples (room %u) at %p: "
             "memory of type %x, attribute %x, access %x (answer %x)\n",
-            (s64)nth, (s64)(r_out_rate ? r_out_rate(out) : -1), (s64)(r_out_channels ? r_out_channels(out) : -1), (s64)r_format(out), size, room, s,
-            (u64)info.type, (u64)info.attr, (u64)info.perm, (u64)rc);
+            (s64)nth, nth_loud >= 0 ? " (not silent)" : "", (s64)(r_out_rate ? r_out_rate(out) : -1), (s64)(r_out_channels ? r_out_channels(out) : -1),
+            (s64)r_format(out), size, room, s, (u64)info.type, (u64)info.attr, (u64)info.perm, (u64)rc);
     if (!s || rc || !(info.perm & Perm_R) || size < 64) return;
     const u64 n = size / 2;
-    u64 nonzero_a = 0, nonzero_b = 0;
+    u64 nonzero_a = 0, nonzero_b = 0, level = 0, step = 0, first = n;
     s32 peak = 0;
     for (u64 k = 0; k < n; k++) {
         const s32 v = s[k] < 0 ? -s[k] : s[k];
         if (v > peak) peak = v;
         if (s[k]) *(k < n / 2 ? &nonzero_a : &nonzero_b) += 1;
+        if (s[k] && first == n) first = k;
+        level += (u64)v;
+        if (k + 2 < n) step += (u64)(s[k + 2] > s[k] ? s[k + 2] - s[k] : s[k] - s[k + 2]);
     }
     nx2_log("[audio]   as 16-bit: %u of the first half's %u are not zero, %u of the second half's; the largest %u\n", nonzero_a, n / 2, nonzero_b, (u64)peak);
+    // (sound in 16 bits changes little from one sample of a channel to the next: the steps sum to less than the samples do. Noise,
+    // or samples of another format read as 16 bits, step about as far as they reach)
+    nx2_log("[audio]   as 16-bit, two channels: the samples sum to %u, the steps from each to the same channel's next to %u (%u hundredths of it)\n", level, step,
+            level ? step * 100 / level : 0);
+    // (the same bytes as 32-bit float samples: zero, of a size sound has (2^-40 to 4), or neither)
+    const u32 *w = (const u32 *)s;
+    u64 zero = 0, sound = 0, other = 0;
+    for (u64 k = 0; k < size / 4; k++) {
+        const u32 e = w[k] >> 23 & 0xFF;
+        if (!(w[k] << 1)) zero++;
+        else if (e >= 87 && e <= 129) sound++;
+        else other++;
+    }
+    nx2_log("[audio]   as 32-bit float: %u are zero, %u of a size sound has, %u neither\n", zero, sound, other);
+    // (what lies behind the buffer, as far again: a game that mixes more than the output takes writes there)
+    if ((u64)s + 2 * size <= info.addr + info.size) {
+        const u32 *more = (const u32 *)((const u8 *)s + size);
+        u64 mzero = 0, msound = 0, mother = 0;
+        for (u64 k = 0; k < size / 4; k++) {
+            const u32 e = more[k] >> 23 & 0xFF;
+            if (!(more[k] << 1)) mzero++;
+            else if (e >= 87 && e <= 129) msound++;
+            else mother++;
+        }
+        nx2_log("[audio]   the %u bytes behind it, as 32-bit float: %u are zero, %u of a size sound has, %u neither\n", size, mzero, msound, mother);
+    }
     for (int part = 0; part < 2; part++) {
         const s16 *p = s + (part ? (n / 2) & ~1ull : 0);
         nx2_log("[audio]   %s: %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n", part ? "from its middle" : "its first", (s64)p[0], (s64)p[1], (s64)p[2],
                 (s64)p[3], (s64)p[4], (s64)p[5], (s64)p[6], (s64)p[7], (s64)p[8], (s64)p[9], (s64)p[10], (s64)p[11], (s64)p[12], (s64)p[13], (s64)p[14],
                 (s64)p[15]);
+    }
+    if (first + 16 <= n) {
+        const u32 *h = (const u32 *)(s + (first & ~1ull));
+        nx2_log("[audio]   from its first that is not zero (sample %u), as words: %x %x %x %x %x %x %x %x\n", first, (u64)h[0], (u64)h[1], (u64)h[2], (u64)h[3],
+                (u64)h[4], (u64)h[5], (u64)h[6], (u64)h[7]);
     }
 }
 // 16-bit samples are made louder here when a volume is asked for, each held to what 16 bits take.
