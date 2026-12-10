@@ -28,6 +28,7 @@ int nx2_ownapplet;
 static volatile int quit, written;
 static volatile u64 flushed;   // bytes on the card (the writer's)
 static volatile int waiting;   // the game has started: a line's caller waits until the card has it
+static int never_wait;         // <folder>/nowait: a line's caller never waits (a game that plays: the last lines before a fault may be lost)
 static Thread writer;
 
 static void put(char *line, int *n, char c) {
@@ -91,7 +92,10 @@ void nx2_log(const char *fmt, ...) {
     if (waiting)
         for (int k = 0; k < 1000 && flushed < at + (u64)n; k++) svcSleepThread(500000);
 }
-void nx2_log_wait(int on) { waiting = on; }
+// (<folder>/nowait: never. A thread of the game's that logged waited for the card's open, write, sync and close, tens of ms: a game
+// with a resolution that changes as it plays makes a texture of a new size now and then, and its drawing thread waited for that
+// line each time; Ocarina of Time, 133 such lines in seven minutes of play, the user saw it stutter; log, 2026-12-10.)
+void nx2_log_wait(int on) { waiting = on && !never_wait; }
 
 static Mutex flush_lock;
 static void flush(void) {
@@ -301,8 +305,11 @@ void nx2_log_start(void) {
         fprintf(mark, "%lld" "\n", (long long)time(NULL));
         fclose(mark);
     }
+    FILE *nowait = fopen(NX2_F("nowait"), "rb");
+    if (nowait) fclose(nowait), never_wait = 1;
     if (R_SUCCEEDED(threadCreate(&writer, writer_main, NULL, NULL, 0x10000, 0x2C, -2))) threadStart(&writer);
     if (before) nx2_log("%s", before);
+    if (never_wait) nx2_log("[log] <folder>/nowait is there: a thread that logs doesn't wait for the card (the last lines before a fault may be lost)\n");
 }
 
 // The program goes back to where it was started from (main's return): its run ended well.

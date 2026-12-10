@@ -631,6 +631,21 @@ void nx2_heaps_watch(void) {
         nx2_log("[heaps] <folder>/noheaps is there: the game's heaps are not measured\n");
         return;
     }
-    if (R_SUCCEEDED(threadCreate(&thread, run, NULL, NULL, 0x10000, 0x2C, -2)) && R_SUCCEEDED(threadStart(&thread))) __atomic_store_n(&thread_up, 1, __ATOMIC_RELEASE);
+    // (On core 4, below every thread of the game's: a look over some 2700 heaps took about 0.3 s of a core each second, and on the
+    // process's default core (0 to 2, where the game's own threads are) at the game's own priority (44, its main thread's) the game
+    // waited for it: Ocarina of Time showed a wait of 45 ms or more between two pictures in most stretches of 256, a stutter the user
+    // saw; log, 2026-12-10. A game's threads get cores 0 to 2 unless they ask for more; the process may use 0 to 5. Where that
+    // can't be had, as before.)
+    int where = 4;
+    if (R_FAILED(threadCreate(&thread, run, NULL, NULL, 0x10000, 0x3B, 4))) {
+        where = -1;
+        if (R_FAILED(threadCreate(&thread, run, NULL, NULL, 0x10000, 0x2C, -2))) return;
+    }
+    if (R_FAILED(threadStart(&thread))) {
+        nx2_log("[heaps] the reader of the game's heaps couldn't be started: the game's heaps are not measured\n");
+        return;
+    }
+    __atomic_store_n(&thread_up, 1, __ATOMIC_RELEASE);
+    nx2_log("[heaps] the reader of the game's heaps runs %s\n", where == 4 ? "on core 4, below every thread of the game's (priority 59)" : "on the default core at priority 44 (core 4 at priority 59 was refused)");
 }
 #endif
