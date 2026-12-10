@@ -32,7 +32,9 @@
 
 void nx2_heap_game(u64 *base, u64 *size);  // svc.c: the game's heap, as it stands
 
-enum { HEAPS = 2048, NAME = 48 };  // (320 were full before the game's large heaps were made: 229 small ones that came and went, a run of 2026-12-09)
+// (320 were full before a game's large heaps were made: 229 small ones that came and went, a run of 2026-12-09. 2048 were full when
+// another game loaded a stage, and 1039 heaps under the stage's own were not read: a run of 2026-12-10)
+enum { HEAPS = 8192, NAME = 48 };
 typedef struct {
     u64 at, start, size, parent, vtable;
     u64 free_now, hole_now, blocks_now;  // (the common kind: its free bytes, its largest free block, how many free blocks)
