@@ -576,6 +576,16 @@ static void run(void *arg) {
             if (w[0]) nx2_allocs_watch(w[0]);
         }
     }
+    // (<folder>/heapsoften: the file at every look for the first five minutes, not every 10 or 30 s: a game that ends before the
+    // next writing leaves the reading from up to 30 s before, which says nothing of what it was doing when it ended. 2026-12-11)
+    u32 often = 0;
+    {
+        FILE *o = fopen(nx2_file("heapsoften"), "rb");
+        if (o) {
+            fclose(o), often = 300;
+            nx2_log("[heaps] <folder>/heapsoften is there: heaps.txt is written at every look for the first %u looks\n", (u64)often);
+        }
+    }
     u32 short_seen = 0;
     const u32 patch_seconds = (u32)(armTicksToNs(armGetSystemTick() - started) / 1000000000ull);  // (the game's run before its first heap was found)
     for (u32 n = 0;; n++) {
@@ -595,7 +605,7 @@ static void run(void *arg) {
         // five minutes, and when it is first refused a mapping. Some GB read each time: not more often)
         if (n == 90 || n % 300 == 150 || first_short) nx2_allocs_checked(zero_pages);
         if (n == 50 || n % 300 == 299) nx2_heaps_said(n == 50 ? "fifty seconds on" : "five minutes on");
-        if ((n < 60 ? n % 10 == 9 : n % 30 == 29) || first_short) file_write(), fit_made(0), nx2_allocs_written();
+        if ((n < often) || (n < 60 ? n % 10 == 9 : n % 30 == 29) || first_short) file_write(), fit_made(0), nx2_allocs_written();
         // (a second between looks, in tenths: the end of the game asks for one more look and the file at once, nx2_heaps_end)
         for (u32 tenth = 0; tenth < 10; tenth++) {
             if (__atomic_load_n(&end_asked, __ATOMIC_ACQUIRE)) {
