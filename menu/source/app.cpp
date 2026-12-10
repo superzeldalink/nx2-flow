@@ -118,6 +118,7 @@ static std::string folder_of_set(const Game& game, const std::string& set) {
 constexpr int kSheetModItem = 200;  // (a row for each mod set: kSheetModItem + its place in mod_sets)
 constexpr int kSheetSdSaves = 150;  // (the game's saves straight on the card, or swapped with the title's)
 constexpr int kSheetStandin = 151;  // (the service stand-in module, put in the game's code or not)
+constexpr int kSheetNotice = 153;   // (what the game loader changed by itself: <folder>/notice.txt, when it is there)
 constexpr int kSheetGpu = 152;      // (graphics memory, main.npdm's word 0x10: the game's own, or forced; LayeredFS)
 // (Graphics memory, forced: the numbers offered, in MB; 0 the game's own)
 constexpr int kGpuChoices[] = {0, 32, 48, 64, 96, 128, 192, 256, 384, 512};
@@ -149,7 +150,20 @@ static std::vector<std::string> mods_checked(const std::string& said) {
     return names;
 }
 
-enum AdvancedRow { kAdvancedMemory, kAdvancedRoom, kAdvancedLearn };
+enum AdvancedRow { kAdvancedMemory, kAdvancedRoom, kAdvancedLearn, kAdvancedLazy, kAdvancedVolume, kAdvancedAuto };
+
+// (a small file of the card has this text in it)
+static bool FileHas(const std::string& card_path, const char* text) {
+    std::string all;
+    if (std::FILE* f = std::fopen(OnCard(card_path).c_str(), "rb")) {
+        char block[1024];
+        for (std::size_t n; all.size() < 65536 && (n = std::fread(block, 1, sizeof block, f)) > 0;) {
+            all.append(block, n);
+        }
+        std::fclose(f);
+    }
+    return all.find(text) != std::string::npos;
+}
 enum SettingRow { kSetFolder, kSetSource, kSetUsbSpeed, kSetPcHost, kSetStart, kSetWhole, kSetShelf, kSetCovers, kSetCases, kSetTheme, kSetDownload, kSetTransfer, kSetCap, kSetRescan, kSetDups, kSetFiles,
                   kSetRenderer, kSetFps, kSetEndless, kSetViews, kSetDump, kSetSounds, kSetMusic, kSetLabels, kSetProgress };
 
@@ -3075,6 +3089,12 @@ void App::OpenSheet() {
             sheet_cursor = static_cast<int>(k);
         }
     }
+    // (the game loader's note, when there is one: the focus on it, so that it is seen; A there only opens it to read)
+    for (std::size_t k = 0; k < rows.size(); ++k) {
+        if (rows[k].id == kSheetNotice) {
+            sheet_cursor = static_cast<int>(k);
+        }
+    }
 }
 
 bool App::WriteGameCfg() {
@@ -3217,6 +3237,15 @@ std::vector<App::Row> App::SheetRows() {
     if (!sheet_layered) {
         // (first of all: they decide how the game starts through LayeredFS)
         rows.insert(rows.begin(), {standin_row, sd_saves});
+        if (Exists(folder + "/notice.txt")) {
+            // (above them, to be seen: the game loader changed something by itself, or left something out after it failed, and
+            // wrote what and why; the loader's fit.c, nx2_notice)
+            Row notice{"Automatic changes", "Read (A)",
+                       "The game loader changed something for this game by itself, or switched something off after the game stopped "
+                       "starting with it. Press A to read what and why. Advanced > Automatic changes turns this off or tries again."};
+            notice.id = kSheetNotice;
+            rows.insert(rows.begin(), std::move(notice));
+        }
         // (advanced, LayeredFS: graphics memory, after Whole RomFS. Not on the screen before a start)
         const int gpu = GpuForced(Value(game_cfg, "gpu"));
         Row gpu_row{"Graphics memory (LayeredFS, advanced)",
@@ -3538,6 +3567,11 @@ void App::ChangeSheet(int row, int dir, bool press) {
             OpenLogViewer(Exists(folder + "/crash.txt"));
         }
         break;
+    case kSheetNotice:
+        if (press) {
+            OpenNoticeViewer();
+        }
+        break;
     case kSheetPlace:
         if (press) {
             OpenPlace();
@@ -3637,6 +3671,7 @@ void App::OpenLogViewer(bool crash) {
     const bool has_crash = Exists(folder + "/crash.txt");
     const bool has_log = Exists(folder + "/log.txt");
     log_is_crash = crash && has_crash;
+    log_is_notice = false;
     log_can_switch = has_crash && has_log;
     log_card_path = folder + (log_is_crash ? "/crash.txt" : "/log.txt");
     log_preview = ReadLogPreview(OnCard(log_card_path));
@@ -3647,9 +3682,33 @@ void App::OpenLogViewer(bool crash) {
     mode = Mode::LogViewer;
 }
 
+// What the game loader changed by itself (<folder>/notice.txt), in the log's viewer: from its top. X there clears it.
+void App::OpenNoticeViewer() {
+    const Game* game = Selected();
+    if (!game) {
+        return;
+    }
+    log_is_crash = false;
+    log_is_notice = true;
+    log_can_switch = false;
+    log_card_path = game->Folder() + "/notice.txt";
+    log_preview = ReadLogPreview(OnCard(log_card_path));
+    log_wrapped = WrapLogLines(font, log_preview.lines, 15, 1140 - 96);
+    log_scroll = 0;
+    mode = Mode::LogViewer;
+}
+
 void App::UpdateLogViewer(const Input& in) {
     if (in.b) {
         mode = Mode::Sheet;
+        return;
+    }
+    if (in.x && log_is_notice) {
+        // (read: the note goes. What it told of stays as it is; Advanced > Automatic changes tries things again)
+        std::remove(OnCard(log_card_path).c_str());
+        log_is_notice = false;
+        mode = Mode::Sheet;
+        Notice("Note cleared");
         return;
     }
     if (in.x && log_can_switch) {
@@ -3706,10 +3765,120 @@ std::vector<App::Row> App::AdvancedRows() {
     rows.push_back({"Auto-raise RAM on stall", Value(game_cfg, "memory_learn") == "on" ? "On" : "Off",
                     "Automatically report more RAM (8992 MB, then 9600 MB) on next launch if startup stalls on a black screen.",
                     true});
+    bool lazy_failed = false;  // (the loader's self-test never came back: it leaves this file, and lazy memory stays off)
+    if (const Game* game = Selected()) {
+        std::FILE* f = std::fopen(OnCard(game->Folder() + "/lazy-test").c_str(), "rb");
+        if (f) {
+            std::fclose(f);
+            lazy_failed = true;
+        }
+    }
+    rows.push_back({"Lazy memory (experimental)",
+                    std::string{Value(game_cfg, "lazy") == "on" ? "On" : "Off"} + (lazy_failed ? ", self-test failed" : ""),
+                    "Game loader only. The game gets a heap of its full reported RAM, but real memory is used only for what it touches. "
+                    "For hosts with less RAM than the game expects (e.g. a Switch 1 title). Needs a host with a system resource. "
+                    "X resets it and clears a failed self-test.",
+                    true});
+    const std::string volume = Value(game_cfg, "volume");
+    rows.push_back({"Volume boost", volume.empty() || volume == "100" ? "Off (100%)" : volume + "%",
+                    "Game loader only. Makes what the game plays louder by this much, for a game that plays too quietly. Above 100% "
+                    "the loudest moments can distort. X resets it.",
+                    true});
+    // (what the game loader does by itself, fit.c: a smaller table of heaps for a game short of memory, known fixes to a game's
+    // code; each on trial, and taken back or left out when the game stops starting with it. <folder>/noauto: none are made.)
+    std::string automatic = "On";
+    if (const Game* game = Selected()) {
+        const std::string folder = game->Folder();
+        automatic = Exists(folder + "/noauto") ? "Off" : "On";
+        if (Exists(folder + "/patch-off")) {
+            automatic += ", patches left out";
+        }
+        if (FileHas(folder + "/fit-state.txt", "status reverted")) {
+            automatic += ", table taken back";
+        }
+    }
+    rows.push_back({"Automatic changes", automatic,
+                    "Game loader only. The loader's own fixes (a smaller heap table, known code patches): each is tried, and taken "
+                    "back if the game stops starting with it. Left/Right: make them or not. X: try again what was left out.",
+                    true});
     return rows;
 }
 
 void App::ChangeAdvanced(int row, int dir) {
+    if (row == kAdvancedVolume) {
+        // (game.cfg's "volume", a percentage: the loader's volume.c. Not there: 100)
+        static constexpr int kSteps[] = {100, 150, 200, 300, 400};
+        constexpr int n = static_cast<int>(sizeof kSteps / sizeof *kSteps);
+        if (dir == 0) {
+            game_cfg["volume"].clear();
+            WriteGameCfg();
+            Notice("Volume boost reset to Off");
+            return;
+        }
+        const int now = Number(Value(game_cfg, "volume"), 100);
+        int k = 0;
+        while (k + 1 < n && kSteps[k] < now) {
+            ++k;
+        }
+        k = std::max(0, std::min(n - 1, k + (dir < 0 ? -1 : 1)));
+        game_cfg["volume"] = kSteps[k] == 100 ? std::string{} : std::to_string(kSteps[k]);
+        WriteGameCfg();
+        return;
+    }
+    if (row == kAdvancedAuto) {
+        const Game* game = Selected();
+        if (!game) {
+            return;
+        }
+        const std::string folder = game->Folder();
+        if (dir == 0) {
+            // (tried again: the changes to the game's code that were left out go on trial once more, a table that was taken
+            // back may be fitted again; and the note that told of them goes)
+            bool any = false;
+            if (std::remove(OnCard(folder + "/patch-off").c_str()) == 0) {
+                any = true;
+                std::remove(OnCard(folder + "/patch-died").c_str());
+                if (std::FILE* f = std::fopen(OnCard(folder + "/patch-trial").c_str(), "wb")) {
+                    std::fputs("0\n", f);
+                    std::fclose(f);
+                }
+            }
+            if (FileHas(folder + "/fit-state.txt", "status reverted") && std::remove(OnCard(folder + "/fit-state.txt").c_str()) == 0) {
+                any = true;
+            }
+            const bool note = std::remove(OnCard(folder + "/notice.txt").c_str()) == 0;
+            Notice(any ? "Tried again at the next start" : note ? "Note cleared; nothing was left out" : "Nothing was left out");
+            return;
+        }
+        const std::string file = folder + "/noauto";
+        if (Exists(file)) {
+            std::remove(OnCard(file).c_str());
+        } else {
+            MakeFolders(folder);
+            if (std::FILE* f = std::fopen(OnCard(file).c_str(), "wb")) {
+                std::fclose(f);
+            } else {
+                Notice("Could not write to SD card", true);
+            }
+        }
+        return;
+    }
+    if (row == kAdvancedLazy) {
+        // (off by default. X resets it, and forgets a self-test of the loader's that never came back, <folder>/lazy-test, so that
+        // turning it on again tries it again)
+        if (dir == 0) {
+            if (const Game* game = Selected()) {
+                std::remove(OnCard(game->Folder() + "/lazy-test").c_str());
+            }
+            game_cfg["lazy"].clear();
+            WriteGameCfg();
+            Notice("Lazy memory reset to Off");
+            return;
+        }
+        game_cfg["lazy"] = Value(game_cfg, "lazy") == "on" ? "" : "on";
+        WriteGameCfg();
+        return;
+    }
     if (row == kAdvancedLearn) {
         // (off by default: on, a start that stands still with no picture is told of more memory the next time)
         const bool on = Value(game_cfg, "memory_learn") == "on";
@@ -3782,7 +3951,7 @@ void App::UpdateAdvanced(const Input& in) {
     if (in.up && advanced_cursor > 0) {
         --advanced_cursor;
     }
-    if (in.down && advanced_cursor < 2) {
+    if (in.down && advanced_cursor < kAdvancedAuto) {
         ++advanced_cursor;
     }
     if (in.left) {
@@ -6666,7 +6835,7 @@ void App::DrawSheet(Canvas& c) {
 
     const int id = sheet_cursor < static_cast<int>(rows.size()) ? rows[sheet_cursor].id : -1;
     const bool arrows = sheet_cursor < static_cast<int>(rows.size()) && rows[sheet_cursor].arrows;
-    const bool opens = id == kSheetSaves || id == kSheetAdvanced || id == kSheetViewLog || id == kSheetPlace;
+    const bool opens = id == kSheetSaves || id == kSheetAdvanced || id == kSheetViewLog || id == kSheetPlace || id == kSheetNotice;
     if (sheet_layered) {
         if (id == kSheetGo) {
             if (preview.ok && preview.small) {
@@ -6863,8 +7032,11 @@ void App::DrawAdvanced(Canvas& c) {
                       "Incorrect values can prevent games from starting. Press X on a row to reset it to its default.") +
            18;
     const std::vector<Row> rows = AdvancedRows();
-    DrawRows(c, x + 28, top, w - 56, rows, advanced_cursor);
-    DrawHelp(c, x + 34, top + static_cast<int>(rows.size()) * (kRowH + kRowGap) + 12, w - 68, rows[advanced_cursor].help);
+    // (five rows at a time, the list moving with the cursor: with more, the help under them has no room left on the panel)
+    constexpr int kAdvancedVisible = 5;
+    const int shown = std::min(static_cast<int>(rows.size()), kAdvancedVisible);
+    DrawRows(c, x + 28, top, w - 56, rows, advanced_cursor, kAdvancedVisible);
+    DrawHelp(c, x + 34, top + shown * (kRowH + kRowGap) + 12, w - 68, rows[advanced_cursor].help);
     font.Draw(c, x + 34, y + h - 24, font.TruncateFront("Written to " + game->Folder() + "/game.cfg", 16, w - 68), 16, kColTextDim);
     DrawHints(c, {{"< >", "Change"}, {"X", "Reset"}, {"B", "Back"}});
 }
@@ -7054,10 +7226,10 @@ void App::DrawLogViewer(Canvas& c) {
         DrawIcon(c, Icon::Warning, x + 42.0f, y + 36.0f, 24.0f, kColWarnText);
         tx += 34;
     }
-    const char* title = log_is_crash ? "Crash report" : "Last log";
+    const char* title = log_is_crash ? "Crash report" : log_is_notice ? "Automatic changes" : "Last log";
     font.Draw(c, tx, y + 46, title, 26, kColText);
 
-    const std::string meta = game->title + " \xC2\xB7 " + (log_is_crash ? "crash.txt" : "log.txt") +
+    const std::string meta = game->title + " \xC2\xB7 " + (log_is_crash ? "crash.txt" : log_is_notice ? "notice.txt" : "log.txt") +
                              (log_preview.ok ? " \xC2\xB7 " + HumanSize(log_preview.file_size) : "");
     const int meta_room = w - (tx - x) - font.Measure(title, 26) - 56;
     if (meta_room > 120) {
@@ -7116,6 +7288,9 @@ void App::DrawLogViewer(Canvas& c) {
     std::vector<std::pair<const char*, const char*>> hints = {{"Up Down", "Scroll"}, {"L R", "Page"}};
     if (log_can_switch) {
         hints.push_back({"X", log_is_crash ? "Last log" : "Crash report"});
+    }
+    if (log_is_notice) {
+        hints.push_back({"X", "Clear note"});
     }
     hints.push_back({"B", "Back"});
     DrawHints(c, hints);

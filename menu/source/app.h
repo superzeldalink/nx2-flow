@@ -218,6 +218,7 @@ private:
 
     void OpenSheet();
     void OpenLogViewer(bool crash);
+    void OpenNoticeViewer();
     void OpenPicker();
     void PickerLook();
     void OpenTransfer();
@@ -546,6 +547,7 @@ private:
     // In-app crash.txt / log.txt tail viewer.
     std::string log_card_path;
     bool log_is_crash{};
+    bool log_is_notice{}; // (<folder>/notice.txt: what the game loader changed by itself, or left out)
     bool log_can_switch{};
     LogPreview log_preview;
     std::vector<std::string> log_wrapped;

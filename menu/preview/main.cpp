@@ -847,5 +847,44 @@ int main(int argc, char** argv) {
     scripts.Act("exit", 30);
     scripts.Shot("62-exit-question");
     scripts.Press(Key('b'), 30);
+    // the game loader's own changes: the note it leaves in a game's folder, shown first in the game's options and read on screen;
+    // and the two rows of the advanced options for them (the volume, the automatic changes)
+    Flow::SetCardRoot(argv[1]);
+    {
+        const std::string folder = std::string{argv[1]} + "/nx2-flow/0400f00000001000";
+        if (std::FILE* f = std::fopen((folder + "/notice.txt").c_str(), "wb")) {
+            std::fputs("2026-12-10 05:10 UTC\nThe changes to this game's code (the patch files in exefs_patches) are left out from now on: the game ended "
+                       "itself at its start with them while they were on trial. The game starts without them. To have them tried again: nx2-flow menu > "
+                       "the game's options > Advanced > Automatic changes > X, or delete patch-off in the game's folder. Other patch files put there are "
+                       "tried by themselves.\n\n",
+                       f);
+            std::fclose(f);
+        }
+        if (std::FILE* f = std::fopen((folder + "/patch-off").c_str(), "wb")) {
+            std::fputs("the game ended itself at its start with them\nsum 1\n", f);
+            std::fclose(f);
+        }
+    }
+    Run own;
+    own.out = argv[2];
+    own.app.Start();
+    own.Press({}, 120);
+    own.Act("select:0400f00000001000", 60);
+    own.Act("options");
+    own.Shot("90-options-automatic-note");
+    own.ToRow("Automatic changes", 10);
+    own.Press(Key('a'), 30);
+    own.Shot("91-automatic-note-read");
+    own.Press(Key('b'));
+    own.ToRow("Advanced", 10);
+    own.Press(Key('a'), 30);
+    own.Press(Key('a'));
+    own.ToRow("Volume boost", 10);
+    own.Press(Key('R'), 2, 10);
+    own.Shot("92-advanced-volume");
+    own.ToRow("Automatic changes", 10);
+    own.Shot("93-advanced-automatic");
+    own.Press(Key('x'), 30);
+    own.Shot("94-advanced-automatic-tried-again");
     return 0;
 }
