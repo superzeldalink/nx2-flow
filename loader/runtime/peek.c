@@ -5,6 +5,7 @@
 // written to the log when it ends itself; every path it opens is logged as it opens it too.
 //
 // The calls run on the game's threads: no C library there (see log.c). nx2_peek_override runs as the modules are bound.
+#include <stdio.h>
 #include <string.h>
 #include <switch.h>
 
@@ -107,8 +108,97 @@ static void abort_impl(void) {
     nx2_exit();
 }
 
+// <folder>/opens (without <folder>/debug): of the files the game opens, only those it is refused are said, with their path, and
+// those whose path holds the word in the file (an empty file: none). Every fifty looks one line says how many files were opened,
+// the last one's path, and how much was read of the game's files off the card: a game that stays at a loading screen says so
+// whether it still opens and reads, or waits for something else. (A game stayed black after a save was loaded, 2026-12-10: its
+// player's heap was made and ended within seconds, and nothing in the log said whether a file had been refused it.)
+#define ENTRY_TYPE "_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc"
+enum { PATH = 200 };
+static void *real_entry;
+static int opens_on;
+static char opens_word[32];
+static u32 opens_n, opens_refused, entries_refused, opens_word_said, opens_said_at;
+static char opens_last[PATH];
+u64 nx2_rom_reads, nx2_rom_kb, nx2_rom_ms;  // (game.c: the reads of the game's own files, counted there)
+
+static void copy_path(char *to, const char *from) {
+    u32 k = 0;
+    if (from)
+        for (; k < PATH - 1 && from[k]; k++) to[k] = (from[k] >= 32 && from[k] < 127) ? from[k] : '?';
+    to[k] = 0;
+}
+static int holds(const char *path, const char *word) {
+    if (!path || !word[0]) return 0;
+    for (const char *p = path; *p; p++) {
+        u32 k = 0;
+        while (word[k] && p[k] == word[k]) k++;
+        if (!word[k]) return 1;
+    }
+    return 0;
+}
+static u32 open_file_quiet(void *handle, const char *path, int mode) {
+    u32 (*f)(void *, const char *, int) = real(OPEN_FILE, &real_open);
+    const u32 rc = f ? f(handle, path, mode) : 0x202;
+    const u32 n = __atomic_add_fetch(&opens_n, 1, __ATOMIC_RELAXED);
+    copy_path(opens_last, path);  // (two threads at once may mix two paths here: it is only for the line of every fifty looks)
+    if (rc) {
+        if (__atomic_add_fetch(&opens_refused, 1, __ATOMIC_RELAXED) <= 400) {
+            char p[PATH];
+            copy_path(p, path);
+            nx2_log("[opens] nn::fs::OpenFile \"%s\" (mode %u) is refused: %x (the game's open number %u)\n", p, (u64)mode, (u64)rc, (u64)n);
+        }
+    } else if (holds(path, opens_word) && __atomic_add_fetch(&opens_word_said, 1, __ATOMIC_RELAXED) <= 200) {
+        char p[PATH];
+        copy_path(p, path);
+        nx2_log("[opens] nn::fs::OpenFile \"%s\" (mode %u): opened (the game's open number %u)\n", p, (u64)mode, (u64)n);
+    }
+    return rc;
+}
+static u32 entry_type_quiet(void *type, const char *path) {
+    u32 (*f)(void *, const char *) = real(ENTRY_TYPE, &real_entry);
+    const u32 rc = f ? f(type, path) : 0x202;
+    if (rc && __atomic_add_fetch(&entries_refused, 1, __ATOMIC_RELAXED) <= 200) {
+        char p[PATH];
+        copy_path(p, path);
+        nx2_log("[opens] nn::fs::GetEntryType \"%s\" is refused: %x\n", p, (u64)rc);
+    }
+    return rc;
+}
+void nx2_opens_say(int look) {  // (loader.c's watch thread, every fifty looks)
+    if (!opens_on) return;
+    const u32 n = __atomic_load_n(&opens_n, __ATOMIC_RELAXED);
+    char p[PATH];
+    copy_path(p, opens_last);
+    nx2_log("[opens] look %d: %u files opened so far (%u since the last such line), %u refused, %u asked of and not there; the last opened: \"%s\"\n",
+            (s64)look, (u64)n, (u64)(n - opens_said_at), (u64)__atomic_load_n(&opens_refused, __ATOMIC_RELAXED),
+            (u64)__atomic_load_n(&entries_refused, __ATOMIC_RELAXED), p);
+    nx2_log("[opens] look %d: of the game's own files, %u reads off the card so far, %u MB, %u s spent in them\n", (s64)look,
+            __atomic_load_n(&nx2_rom_reads, __ATOMIC_RELAXED), __atomic_load_n(&nx2_rom_kb, __ATOMIC_RELAXED) >> 10,
+            __atomic_load_n(&nx2_rom_ms, __ATOMIC_RELAXED) / 1000);
+    opens_said_at = n;
+}
+
 void *nx2_peek_override(const char *name) {
-    if (!nx2_debug) return NULL;
+    static int looked;
+    if (!looked) {  // (as the modules are bound, on the port's own thread: the C library may be used here)
+        looked = 1;
+        FILE *f = fopen(NX2_F("opens"), "rb");
+        if (f) {
+            size_t got = fread(opens_word, 1, sizeof opens_word - 1, f);
+            while (got && (opens_word[got - 1] == 10 || opens_word[got - 1] == 13 || opens_word[got - 1] == ' ')) got--;
+            opens_word[got] = 0;
+            fclose(f);
+            opens_on = 1;
+            nx2_log("[opens] <folder>/opens is there: the files the game is refused are said, and those with \"%s\" in their path\n", opens_word);
+        }
+    }
+    if (!nx2_debug) {
+        if (!opens_on) return NULL;
+        if (!strcmp(name, OPEN_FILE)) return open_file_quiet;
+        if (!strcmp(name, ENTRY_TYPE)) return entry_type_quiet;
+        return NULL;
+    }
     if (!strcmp(name, OPEN_FILE)) return open_file;
     if (!strcmp(name, STRCMP)) return compare;
     if (!strcmp(name, ABORT)) return abort_impl;

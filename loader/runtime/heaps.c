@@ -34,7 +34,9 @@ void nx2_heap_game(u64 *base, u64 *size);  // svc.c: the game's heap, as it stan
 
 // (320 were full before a game's large heaps were made: 229 small ones that came and went, a run of 2026-12-09. 2048 were full when
 // another game loaded a stage, and 1039 heaps under the stage's own were not read: a run of 2026-12-10)
-enum { HEAPS = 8192, NAME = 48 };
+// (not more rows than the loader's own memory had with 8192 of the rows before <folder>/heapsay: a larger loader leaves a game
+// less, and a game told a fixed figure then has less than 64 MB beside its heap. The most seen in use: 3717)
+enum { HEAPS = 7936, NAME = 48 };
 typedef struct {
     u64 at, start, size, parent, vtable;
     u64 free_now, hole_now, blocks_now;  // (the common kind: its free bytes, its largest free block, how many free blocks)
@@ -44,6 +46,8 @@ typedef struct {
     u32 depth, exp, looks, gone;
     u32 seen, checks;                    // (the looks it was in the tree at; the checks of its free blocks' pages)
     u32 last;                            // (the look it was last in the tree at)
+    u32 said_n;                          // (<folder>/heapsay: the lines said of what it holds)
+    u64 said;                            // (and the word that was last said of it)
     char name[NAME];
 } Heap;
 static Heap heaps[HEAPS];
@@ -264,6 +268,39 @@ static void fresh_pass(void) {
     fresh_ms = (u32)(armTicksToNs(armGetSystemTick() - start) / 1000000ull), fresh_mb = (u32)(read >> 20);
 }
 
+// <folder>/heapsay: the heaps whose name begins with one of the words in the file (one a line, 8 at most) have their coming, what
+// they hold and their going said in the log as it happens, with the look and the second; a line that begins with '>' names one
+// heap of which is said, each time it grows by 8 MB, how far the heaps inside it reach. (An actor's heap that is made and ended
+// within seconds is otherwise only a row "seen 2" in heaps.txt, and nothing ties it to the log's other lines: a game's player,
+// 2026-12-10. Of a heap of the kind not read here the first word kept is taken as where its use ends: it was so for those.)
+enum { SAY = 8 };
+static char say[SAY][24], say_parent[NAME];
+static u32 say_n;
+static u64 say_far;
+static int said_name(const char *name) {
+    for (u32 k = 0; k < say_n; k++) {
+        u32 c = 0;
+        while (say[k][c] && name[c] == say[k][c]) c++;
+        if (!say[k][c]) return 1;
+    }
+    return 0;
+}
+static u64 seconds(void) { return armTicksToNs(armGetSystemTick() - started) / 1000000000ull; }
+static void say_read(void) {
+    FILE *f = fopen(NX2_F("heapsay"), "rb");
+    if (!f) return;
+    char line[64];
+    while (fgets(line, sizeof line, f)) {
+        u32 n = 0;
+        while (line[n] && line[n] != 10 && line[n] != 13) n++;
+        line[n] = 0;
+        if (line[0] == '>' && n > 1 && n < NAME) memcpy(say_parent, line + 1, n);
+        else if (n && n < 24 && say_n < SAY && line[0] != '>') memcpy(say[say_n++], line, n + 1);
+    }
+    fclose(f);
+    nx2_log("[heaps] <folder>/heapsay is there: %u beginnings of names are followed in the log, and what is inside \"%s\"\n", (u64)say_n, say_parent);
+}
+
 static Heap *entry(u64 at, u64 start, u64 size, u64 parent, u64 vtable, u64 name_at, u32 depth) {
     for (u32 k = 0; k < nheaps; k++)
         if (heaps[k].at == at && heaps[k].start == start && heaps[k].size == size && heaps[k].parent == parent) return &heaps[k];
@@ -281,6 +318,8 @@ static Heap *entry(u64 at, u64 start, u64 size, u64 parent, u64 vtable, u64 name
     h->at = at, h->start = start, h->size = size, h->parent = parent, h->vtable = vtable, h->depth = depth;
     h->free_least = h->hole_least = h->fresh_least = ~0ull;
     name_read(name_at, h->name);
+    if (say_n && said_name(h->name))
+        nx2_log("[heaps] look %u, %u s: \"%s\" is there: %u KB at %x, in the heap at %x\n", (u64)looks_done + 1, seconds(), h->name, size >> 10, start, parent);
     if (h == &heaps[nheaps]) __atomic_store_n(&nheaps, nheaps + 1, __ATOMIC_RELEASE);
     return h;
 }
@@ -311,11 +350,20 @@ static void look(void) {
         Heap *h = entry(at, start, size, w[7], w[0], w[4], d);
         if (!h) rows_missed++;
         if (h) {
+            const int back = h->seen && h->last != looks_done;  // (in the tree again after a look it was not in)
             h->gone = 0, h->seen++, h->last = looks_done + 1;
             if (exp_look(h, NULL, NULL, NULL))
                 h->exp = 1, h->looks++;
             else if (h->exp)
                 torn++;
+            if (say_n && said_name(h->name)) {
+                if (back) nx2_log("[heaps] look %u, %u s: \"%s\" (%u KB at %x) is there again\n", (u64)looks_done + 1, seconds(), h->name, size >> 10, start);
+                if (!h->exp && h->words[0] != h->said && h->words[0] >= start && h->words[0] <= start + size && h->said_n < 24) {
+                    h->said = h->words[0], h->said_n++;
+                    nx2_log("[heaps] look %u, %u s: \"%s\" (%u KB at %x) holds %u KB\n", (u64)looks_done + 1, seconds(), h->name, size >> 10, start,
+                            (h->words[0] - start) >> 10);
+                }
+            }
         }
         // its children: a list whose end is at +0x40 (the one before, the next), then how many and where a child's link is in it
         const u64 list = at + 0x40;
@@ -332,6 +380,28 @@ static void look(void) {
             node = next;
         }
     }
+    if (say_n)
+        for (u32 k = 0; k < nheaps; k++)
+            if (heaps[k].gone && heaps[k].last == looks_done && said_name(heaps[k].name))
+                nx2_log("[heaps] look %u, %u s: \"%s\" (%u KB at %x) is gone; it was there at %u looks%s\n", (u64)looks_done + 1, seconds(), heaps[k].name,
+                        heaps[k].size >> 10, heaps[k].start, (u64)heaps[k].seen, torn ? " (this look did not hold together)" : "");
+    if (say_parent[0])
+        for (u32 k = 0; k < nheaps; k++) {
+            if (heaps[k].gone || strcmp(heaps[k].name, say_parent)) continue;
+            u64 held = 0, far = 0;
+            u32 n = 0;
+            for (u32 c = 0; c < nheaps; c++)
+                if (!heaps[c].gone && heaps[c].parent == heaps[k].at && heaps[c].start >= heaps[k].start) {
+                    held += heaps[c].size, n++;
+                    if (heaps[c].start + heaps[c].size - heaps[k].start > far) far = heaps[c].start + heaps[c].size - heaps[k].start;
+                }
+            if (far >= say_far + (8u << 20) || (!say_far && far)) {
+                say_far = far;
+                nx2_log("[heaps] look %u, %u s: \"%s\" (%u KB) has %u heaps inside it of %u KB together; the furthest ends %u KB in\n", (u64)looks_done + 1,
+                        seconds(), heaps[k].name, heaps[k].size >> 10, (u64)n, held >> 10, far >> 10);
+            }
+            break;
+        }
     looks_done++;
     if (torn) looks_torn++;
 }
@@ -464,6 +534,7 @@ static Thread thread;
 static void run(void *arg) {
     (void)arg;
     started = armGetSystemTick();
+    say_read();
     u64 base = 0, size = 0;
     for (u32 tries = 0;; tries++) {
         for (u32 tenth = 0; tenth < 10; tenth++) {

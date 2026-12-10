@@ -773,6 +773,10 @@ static void watch(void *arg) {
                 }
             }
             if (RUNNING_ONLY && n >= 10 && n % 5 == 0) nx2_log("[watch] look %d\n", (s64)n);
+            {
+                extern void nx2_opens_say(int look);  // (peek.c: with <folder>/opens, the files opened and read so far)
+                if (n >= 10 && n % 50 == 0) nx2_opens_say(n);
+            }
             if (n % 30 == 29) nx2_lazy_status("now");
             nx2_peek_say(n);
             if (pause_at && n == pause_at) {

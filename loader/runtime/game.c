@@ -1196,6 +1196,12 @@ static u32 rom_image_read(u32 which, u64 offset, u8 *to, u64 size, u64 *got) {
                     const u64 began = armGetSystemTick();
                     rc = nup_read(e->at + (in - e->data), to, take);
                     const u64 ms = armTicksToNs(armGetSystemTick() - began) / 1000000;
+                    {
+                        extern u64 nx2_rom_reads, nx2_rom_kb, nx2_rom_ms;  // (peek.c: said every fifty looks, with <folder>/opens)
+                        __atomic_fetch_add(&nx2_rom_reads, 1, __ATOMIC_RELAXED);
+                        __atomic_fetch_add(&nx2_rom_kb, take >> 10, __ATOMIC_RELAXED);
+                        __atomic_fetch_add(&nx2_rom_ms, ms, __ATOMIC_RELAXED);
+                    }
                     static u32 slow;
                     if (ms >= 100 && slow++ < 48)
                         nx2_log("[rom] a read of %u KB, %u MB into the NUP file, took %u ms\n", take >> 10, (e->at + (in - e->data)) >> 20, ms);
