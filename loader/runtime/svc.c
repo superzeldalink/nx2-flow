@@ -944,6 +944,9 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
     u8 asked[0x100];
     const int asks_service = is_sm && cmd == 1, forced = asks_service && nx2_refuse[0] && listed(nx2_refuse, text);
     for (u32 k = 0; asks_service && k < 0x100; k++) asked[k] = m[k];
+    // (<folder>/ipclog: each message said as it is sent too, not only once answered: a request that never comes back is seen.
+    // Metroid Prime 4 waited for good in one, right after a transfer memory of 12 MB, 2026-12-11)
+    if (nx2_ipclog) nx2_log("[ipc] %s (handle %x) type %u command %d: sent, from %s+%x\n", who, (u64)h, (u64)type, (s64)(s32)cmd, module, off);
     const u32 rc = forced ? 0 : svcSendSyncRequest(h);
     if (forced) {  // (<folder>/refuse: as if sm: had said "not allowed")
         for (u32 k = 0; k < 0x100; k++) m[k] = 0;

@@ -47,6 +47,11 @@ typedef uint64_t u64;
 __attribute__((unused)) static u32 min_side = 512;
 __attribute__((unused)) static void (*sdk_relocate)(void *table);
 __attribute__((unused)) static u64 files_done, textures_done, before_bytes, after_bytes, files_left;
+// (<folder>/texhalf "dry": each file is checked and what would be cut is counted and said, nothing written: how much smaller a
+// game's textures would be, its pictures left as they are. Bananza, 2026-12-11: its later stages need more memory than it has.
+// A file relocated again is counted again.)
+__attribute__((unused)) static int dry;
+__attribute__((unused)) static u64 files_dry;
 
 static u16 r16(const u8 *p) { return (u16)(p[0] | p[1] << 8); }
 static u32 r32(const u8 *p) { return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24; }
@@ -154,6 +159,23 @@ u8 *nx2_texhalf_file(u8 *f, u32 smallest) {
         any |= x->cut;
     }
     if (align_up(at, 0x1000) != rlt || !any) return NULL;
+#if !defined(NX2_TEXHALF_CAVE) && !defined(NX2_TEXHALF_TEST)
+    if (dry) {
+        u64 before = 0, after = 0, cuts = 0;
+        for (u32 i = 0; i < count; i++) {
+            if (!t[i].cut) continue;
+            u32 bpb = 1, bw = 1, bh = 1;
+            format(t[i].fmt, &bpb, &bw, &bh);
+            before += t[i].size, after += t[i].size - level_size(bpb, bw, bh, t[i].w, t[i].h, 0, t[i].bhl), cuts++;
+        }
+        const u64 tex = __atomic_add_fetch(&textures_done, cuts, __ATOMIC_RELAXED);
+        const u64 b = __atomic_add_fetch(&before_bytes, before, __ATOMIC_RELAXED), a = __atomic_add_fetch(&after_bytes, after, __ATOMIC_RELAXED);
+        const u64 n = __atomic_add_fetch(&files_dry, 1, __ATOMIC_RELAXED);
+        if (n <= 3 || n % 250 == 0)
+            nx2_log("[texhalf] only counted: %u files, %u textures that would be made smaller: %u MB of them -> %u MB\n", n, tex, b >> 20, a >> 20);
+        return NULL;
+    }
+#endif
     // The checks have passed: from here the file is written. The data is moved down, one texture after another.
     u64 pos = data0;
     u64 before = 0, after = 0, cuts = 0;
@@ -219,7 +241,7 @@ static void relocate(void *table) {
                 nx2_log("[texhalf] %u files, %u textures made smaller: %u MB of them -> %u MB (%u texture files left as they were)\n", n,
                         __atomic_load_n(&textures_done, __ATOMIC_RELAXED), __atomic_load_n(&before_bytes, __ATOMIC_RELAXED) >> 20,
                         __atomic_load_n(&after_bytes, __ATOMIC_RELAXED) >> 20, __atomic_load_n(&files_left, __ATOMIC_RELAXED));
-        } else if (r32(t - r32(t + 4)) == SIG_BNTX) {
+        } else if (!dry && r32(t - r32(t + 4)) == SIG_BNTX) {
             __atomic_add_fetch(&files_left, 1, __ATOMIC_RELAXED);
         }
     }
@@ -234,14 +256,19 @@ void *nx2_texhalf_override(const char *name) {
     char text[32] = {0};
     fread(text, 1, sizeof text - 1, f);
     fclose(f);
-    const unsigned long side = strtoul(text, NULL, 10);
+    dry = text[0] == 'd' && text[1] == 'r' && text[2] == 'y';
+    const unsigned long side = strtoul(text + (dry ? 3 : 0), NULL, 10);
     if (side >= 16 && side <= 16384) min_side = (u32)side;
     sdk_relocate = (void (*)(void *))nx2_symbol(name);
     if (!sdk_relocate) {
         nx2_log("[texhalf] <folder>/texhalf is there, but no module defines %s: textures are left as they are\n", name);
         return NULL;
     }
-    nx2_log("[texhalf] <folder>/texhalf is there: textures of both sides %u or more lose their largest level as the game loads them\n", (u64)min_side);
+    if (dry)
+        nx2_log("[texhalf] <folder>/texhalf says dry: textures of both sides %u or more that would lose their largest level are counted, none changed\n",
+                (u64)min_side);
+    else
+        nx2_log("[texhalf] <folder>/texhalf is there: textures of both sides %u or more lose their largest level as the game loads them\n", (u64)min_side);
     return (void *)relocate;
 }
 #endif
