@@ -18,6 +18,103 @@
 // the report itself is copied nowhere.
 // 1: there is one, and `to` says which; 0: none; -1: the reports can't be asked.
 #ifdef __SWITCH2__
+// The files the console attached to a report (a Switch 2's report of a fault says NxdmpIsAttached, SyslogIsAttached): each one's
+// place in the list, name and size into report.txt, and each whose name hasn't "log" in it (the system's own logs, which may
+// have anything of the console in them, are only named) copied to <folder>/report-<name>.dat, 31 MB of it at most: a crash
+// dump would say where the program was. The service's list is read as it comes, whatever its layout: an entry is wherever the
+// report's own id is, the attachment's id the 16 bytes after it, its name the first word after those (the entry's bytes are
+// written too, to see the layout by).
+static void attachments(Service *session, Service *mgr, const u8 *report_id, FILE *out) {
+    static u8 buf[0x1000];
+    struct {
+        u8 id[16];
+    } in;
+    memcpy(in.id, report_id, 16);
+    u32 count = 0;
+    int how = 6;
+    memset(buf, 0, sizeof buf);
+    Result rc = serviceDispatchInOut(mgr, 6, in, count, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out}, .buffers = {{buf, sizeof buf}});
+    if (R_FAILED(rc)) {  // (the list's buffer of either kind the service may want)
+        fprintf(out, "attachments: the manager's list (6): %x\n", rc);
+        memset(buf, 0, sizeof buf);
+        rc = serviceDispatchInOut(mgr, 6, in, count, .buffer_attrs = {SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out}, .buffers = {{buf, sizeof buf}});
+    }
+    if (R_FAILED(rc)) {
+        fprintf(out, "attachments: the manager's list (6, its buffer chosen by the service): %x\n", rc);
+        memset(buf, 0, sizeof buf);
+        how = 5;
+        rc = serviceDispatchIn(mgr, 5, in, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out}, .buffers = {{buf, sizeof buf}});
+        if (R_FAILED(rc)) {
+            fprintf(out, "attachments: the manager's list (5): %x\n", rc);
+            return;
+        }
+        count = *(const u32 *)buf;
+    }
+    fprintf(out, "attachments: %u, the list by the manager's command %d\n", count, how);
+    unsigned found = 0;
+    for (unsigned at = 0; at + 32 <= sizeof buf && found < 8; at += 4) {
+        if (memcmp(buf + at, report_id, 16)) continue;
+        const u8 *e = buf + at;
+        found++;
+        char name[40] = {0};
+        for (unsigned k = 32; k < 0x60 && at + k < sizeof buf && !name[0]; k++) {
+            unsigned n = 0;
+            while (n < 39 && at + k + n < sizeof buf && e[k + n] > 0x20 && e[k + n] < 0x7f) n++;
+            if (n >= 3) memcpy(name, e + k, n);
+        }
+        fprintf(out, "attachment %u (at %x of the list, \"%s\"):", found, at, name);
+        for (unsigned k = 0; k < 0x60 && at + k < sizeof buf; k++) fprintf(out, "%s%02x", k % 8 ? "" : " ", e[k]);
+        fputc('\n', out);
+        int log = 0;
+        for (unsigned k = 0; name[k] && name[k + 1] && name[k + 2]; k++)
+            if ((name[k] | 32) == 'l' && (name[k + 1] | 32) == 'o' && (name[k + 2] | 32) == 'g') log = 1;
+        Service att;
+        rc = serviceDispatch(session, 2, .out_num_objects = 1, .out_objects = &att);
+        if (R_FAILED(rc)) {
+            fprintf(out, "  the attachment service: %x\n", rc);
+            break;
+        }
+        struct {
+            u8 id[16];
+        } aid;
+        memcpy(aid.id, e + 16, 16);
+        rc = serviceDispatchIn(&att, 0, aid);
+        s64 length = 0;
+        const Result r2 = R_SUCCEEDED(rc) ? serviceDispatchOut(&att, 5, length) : rc;
+        fprintf(out, "  opened: %x; its size: %x, %lld bytes%s\n", rc, r2, (long long)length, log ? "; a log: not copied" : "");
+        if (R_SUCCEEDED(rc) && !log) {
+            char file[64];
+            unsigned n = 0;
+            for (const char *c = "report-"; *c; c++) file[n++] = *c;
+            for (unsigned k = 0; name[k] && n < 48; k++)
+                file[n++] = (name[k] >= 'a' && name[k] <= 'z') || (name[k] >= 'A' && name[k] <= 'Z') || (name[k] >= '0' && name[k] <= '9') ? name[k] : '_';
+            if (!name[0]) file[n++] = '0' + (char)found;
+            for (const char *c = ".dat"; *c; c++) file[n++] = *c;
+            file[n] = 0;
+            FILE *f = fopen(NX2_F(file), "wb");
+            static u8 chunk[0x10000];
+            s64 done = 0;
+            Result r3 = 0;
+            while (f && done < (31 << 20)) {
+                u32 got = 0;
+                r3 = serviceDispatchOut(&att, 1, got, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out}, .buffers = {{chunk, sizeof chunk}});
+                if (R_FAILED(r3) || !got) break;
+                fwrite(chunk, 1, got, f);
+                done += got;
+            }
+            if (f) fclose(f);
+            fprintf(out, "  copied: %lld bytes to <folder>/%s%s (the last read: %x)\n", (long long)done, file, f ? "" : " (not made)", r3);
+        }
+        if (R_SUCCEEDED(rc)) serviceDispatch(&att, 4);
+        serviceClose(&att);
+    }
+    if (!found) {
+        fprintf(out, "attachments: the report's id is nowhere in the list; its first bytes:");
+        for (unsigned k = 0; k < 0x80; k++) fprintf(out, "%s%02x", k % 8 ? "" : " ", buf[k]);
+        fputc('\n', out);
+    }
+}
+
 int nx2_erpt_last(char *to, size_t size, s64 from, s64 to_time) {
     Service r, mgr;
     int found = -1;
@@ -63,9 +160,10 @@ int nx2_erpt_last(char *to, size_t size, s64 from, s64 to_time) {
                     FILE *out = fopen(NX2_F("report.txt"), "w");
                     if (out) {
                         fprintf(out, "The console's own report of the fault that ended the run before (error %s, %u bytes, written at %lld by the "
-                                     "console's clock): the values of its fields that say where the program was, then all its fields by name\n",
+                                     "console's clock): the values of its fields that say where the program was, all its fields by name, the files attached to it\n",
                                 code, got, (long long)when);
                         nx2_report_fields(head, got, out);
+                        attachments(&r, &mgr, list + 8 + k * 0x70 + 4, out);
                         fclose(out);
                     }
                     break;

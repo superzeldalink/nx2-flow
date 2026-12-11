@@ -1,7 +1,7 @@
 // The fields of one of the console's own error reports (erpt.c), written as words: every field's name, and the value of those whose
 // names say where a program was when it was closed (registers, addresses, threads, modules, the fault). A report is MessagePack:
-// field names (strings) each followed by its value. The value of a field whose name has anything of the console's owner or its
-// network in it (an address on a network, a serial number, an account, a place) is never written, whatever else its name says.
+// field names (strings) each followed by its value. Only the values of the fields named in telling() are written: a report has
+// the console's serial number, its network, its settings among its ~400 fields, and none of those is.
 // Plain C over a buffer, with no system calls: tools/bench builds it on the PC to try it (erpt_fields_test.c).
 #include <stdint.h>
 #include <stdio.h>
@@ -138,16 +138,22 @@ static int has(const char *name, unsigned len, const char *const *words) {
     return 0;
 }
 
-// (a field whose value is written: its name says where a program was, and nothing of whose console it is)
+// (a field whose value is written: one of the names below, of the fault and the program's resources (a Switch 2's report of
+// 2026-12-11 had these and 380 others, none with registers); or a name with one of the words after them, none of which that
+// report had. Words in a name matched as parts of it let through others than meant (Pc in Pcie, Pctl): whole names only.)
 static int telling(const char *name, unsigned len) {
-    static const char *const never[] = {"Ip", "IP", "Mac", "MAC", "Dns", "DNS", "Network", "Gateway", "Subnet", "Proxy", "Serial", "Ssid",
-                                        "SSID", "Bssid", "Nickname", "Account", "User", "Wlan", "Wifi", "WiFi", "Lan", "Region", "Country",
-                                        "Location", "Nfc", "Bluetooth", "Device", "Mail", "Phone", "Name", "Nsa", "Nas", "Uuid", "UUID", 0};
-    static const char *const yes[] = {"Pc", "PC", "Lr", "LR", "Sp", "SP", "Fp", "Far", "FAR", "Esr", "ESR", "Elr", "ELR", "Register",
-                                      "Backtrace", "Stack", "Abort", "Exception", "Thread", "Mapped", "Module", "Crash", "Fault",
-                                      "Address", "Addr", "ProgramId", "ErrorCode", "Symbol", "Nso", "BuildId", "Gpr", "GPR", 0};
-    if (len == 10 && !memcmp(name, "ThreadName", 10)) return 1;  // (a thread's name is the program's own, not the user's)
-    return !has(name, len, never) && has(name, len, yes);
+    static const char *const names[] = {"CrashReportFlag", "ErrorCode", "ProgramId", "AbortFlag", "ApplicationAbortFlag", "CrashReportHash",
+                                        "NxdmpIsAttached", "SyslogIsAttached", "GpuCrashDumpIsAttached", "AppletSyslogIsAttached",
+                                        "OccurrenceTick", "ApplicationAliveTime", "AppletTotalActiveTime", "SystemPhysicalMemoryLimit",
+                                        "SystemPhysicalMemoryPeak", "SystemThreadCountLimit", "SystemThreadCountPeak",
+                                        "SystemEventCountLimit", "SystemEventCountPeak", "SystemTransferMemoryCountLimit",
+                                        "SystemTransferMemoryCountPeak", "SystemSessionCountLimit", "SystemSessionCountPeak",
+                                        "RunningApplicationId", "RunningApplicationVersion", "PerformanceMode", "PerformanceConfiguration",
+                                        "ThrottlingType", "TemperatureSoc", "CurrentFanDuty", "AcpCrashReport", "OsVersion", 0};
+    static const char *const words[] = {"Register", "Backtrace", "Exception", "StackTrace", "FaultAddress", "ProgramCounter", 0};
+    for (const char *const *n = names; *n; n++)
+        if (strlen(*n) == len && !memcmp(name, *n, len)) return 1;
+    return has(name, len, words);
 }
 
 static void put(rd *r, FILE *f, int depth) {
@@ -224,7 +230,7 @@ static int name_at(const unsigned char *b, unsigned n, unsigned at, unsigned *fr
 
 // Writes the report's fields to f; the number of fields found.
 int nx2_report_fields(const unsigned char *b, unsigned n, FILE *f) {
-    static char names[8192];
+    static char names[16384];
     unsigned used = 0, count = 0;
     for (unsigned at = 0; at < n;) {
         unsigned from, len;
