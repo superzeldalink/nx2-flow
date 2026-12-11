@@ -50,6 +50,61 @@ static Result list_way(Service *session, int way, const u8 *report_id, u8 *buf, 
     return rc;
 }
 
+// One attachment to <folder>/report-<name>.dat, 31 MB of it at most, on sessions of its own (a way the service doesn't take
+// closes the session): read into a mapped buffer, and if nothing came so, into one the service chooses.
+static void copy_attachment(const u8 *id, const char *name, FILE *out) {
+    char file[64];
+    unsigned n = 0;
+    for (const char *c = "report-"; *c; c++) file[n++] = *c;
+    for (unsigned k = 0; name[k] && n < 48; k++)
+        file[n++] = (name[k] >= 'a' && name[k] <= 'z') || (name[k] >= 'A' && name[k] <= 'Z') || (name[k] >= '0' && name[k] <= '9') ? name[k] : '_';
+    for (const char *c = ".dat"; *c; c++) file[n++] = *c;
+    file[n] = 0;
+    static u8 chunk[0x10000];
+    for (int way = 0; way < 2; way++) {
+        Service s, att;
+        Result rc = smGetService(&s, "erpt:r");
+        if (R_FAILED(rc)) {
+            fprintf(out, "  the reports' service: %x\n", rc);
+            return;
+        }
+        rc = serviceDispatch(&s, 2, .out_num_objects = 1, .out_objects = &att);
+        if (R_FAILED(rc)) {
+            fprintf(out, "  the attachment service: %x\n", rc);
+            serviceClose(&s);
+            return;
+        }
+        struct {
+            u8 id[16];
+        } in;
+        memcpy(in.id, id, 16);
+        rc = serviceDispatchIn(&att, 0, in);
+        s64 length = 0;
+        const Result r2 = R_SUCCEEDED(rc) ? serviceDispatchOut(&att, 5, length) : rc;
+        fprintf(out, "  opened: %x; its size: %x, %lld bytes\n", rc, r2, (long long)length);
+        s64 done = 0;
+        if (R_SUCCEEDED(rc)) {
+            FILE *f = fopen(NX2_F(file), "wb");
+            Result r3 = 0;
+            while (f && done < (31 << 20)) {
+                u32 got = 0;
+                r3 = way ? serviceDispatchOut(&att, 1, got, .buffer_attrs = {SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out}, .buffers = {{chunk, sizeof chunk}})
+                         : serviceDispatchOut(&att, 1, got, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out}, .buffers = {{chunk, sizeof chunk}});
+                if (R_FAILED(r3) || !got) break;
+                fwrite(chunk, 1, got, f);
+                done += got;
+            }
+            if (f) fclose(f);
+            fprintf(out, "  read into %s: %lld bytes to <folder>/%s%s (the last read: %x)\n", way ? "a buffer the service chooses" : "a mapped buffer",
+                    (long long)done, file, f ? "" : " (not made)", r3);
+            serviceDispatch(&att, 4);
+        }
+        serviceClose(&att);
+        serviceClose(&s);
+        if (done > 0 || R_FAILED(rc)) return;
+    }
+}
+
 static void attachments(Service *session, Service *mgr, const u8 *report_id, FILE *out) {
     (void)mgr;
     static u8 buf[0x1000];
@@ -57,75 +112,36 @@ static void attachments(Service *session, Service *mgr, const u8 *report_id, FIL
                                        "5, a mapped buffer", "5, a buffer the service chooses"};
     u32 count = 0;
     int how = -1;
-    for (int way = 0; way < 5 && how < 0; way++) {
+    static const int order[] = {1, 0, 2, 3, 4};  // (1: the way the console took, 2026-12-11)
+    for (int k = 0; k < 5 && how < 0; k++) {
+        const int way = order[k];
         const Result rc = list_way(session, way, report_id, buf, sizeof buf, &count);
         fprintf(out, "attachments: the list asked by command %s: %x\n", ways[way], rc);
         if (R_SUCCEEDED(rc)) how = way;
     }
     if (how < 0) return;
-    Result rc = 0;
-    fprintf(out, "attachments: %u, by the way above\n", count);
-    unsigned found = 0;
-    for (unsigned at = 0; at + 32 <= sizeof buf && found < 8; at += 4) {
-        if (memcmp(buf + at, report_id, 16)) continue;
-        const u8 *e = buf + at;
-        found++;
-        char name[40] = {0};
-        for (unsigned k = 32; k < 0x60 && at + k < sizeof buf && !name[0]; k++) {
-            unsigned n = 0;
-            while (n < 39 && at + k + n < sizeof buf && e[k + n] > 0x20 && e[k + n] < 0x7f) n++;
-            if (n >= 3) memcpy(name, e + k, n);
-        }
-        fprintf(out, "attachment %u (at %x of the list, \"%s\"):", found, at, name);
-        for (unsigned k = 0; k < 0x60 && at + k < sizeof buf; k++) fprintf(out, "%s%02x", k % 8 ? "" : " ", e[k]);
+    fprintf(out, "attachments: %u\n", count);
+    // (the list as the console gave it, 2026-12-11: entries of 0x3c bytes, each the attachment's id (16 bytes), two words (0, 2),
+    // its size (a word), its name (32 bytes): "syslog.bin.lz4" of 50711 bytes, "nxdmp.gz" of 33946)
+    enum { ENTRY = 0x3c };
+    for (u32 k = 0; k < count && k < 8 && (k + 1) * ENTRY <= sizeof buf; k++) {
+        const u8 *e = buf + k * ENTRY;
+        char name[33] = {0};
+        memcpy(name, e + 0x1c, 32);
+        for (int i = 0; i < 32 && name[i]; i++)
+            if (name[i] < 0x21 || name[i] > 0x7e) name[i] = '?';
+        u32 length;
+        memcpy(&length, e + 0x18, 4);
+        fprintf(out, "attachment %u: \"%s\", %u bytes:", (unsigned)k + 1, name, length);
+        for (unsigned i = 0; i < 0x1c; i++) fprintf(out, "%s%02x", i % 4 ? "" : " ", e[i]);
         fputc('\n', out);
         int log = 0;
-        for (unsigned k = 0; name[k] && name[k + 1] && name[k + 2]; k++)
-            if ((name[k] | 32) == 'l' && (name[k + 1] | 32) == 'o' && (name[k + 2] | 32) == 'g') log = 1;
-        Service att;
-        rc = serviceDispatch(session, 2, .out_num_objects = 1, .out_objects = &att);
-        if (R_FAILED(rc)) {
-            fprintf(out, "  the attachment service: %x\n", rc);
-            break;
-        }
-        struct {
-            u8 id[16];
-        } aid;
-        memcpy(aid.id, e + 16, 16);
-        rc = serviceDispatchIn(&att, 0, aid);
-        s64 length = 0;
-        const Result r2 = R_SUCCEEDED(rc) ? serviceDispatchOut(&att, 5, length) : rc;
-        fprintf(out, "  opened: %x; its size: %x, %lld bytes%s\n", rc, r2, (long long)length, log ? "; a log: not copied" : "");
-        if (R_SUCCEEDED(rc) && !log) {
-            char file[64];
-            unsigned n = 0;
-            for (const char *c = "report-"; *c; c++) file[n++] = *c;
-            for (unsigned k = 0; name[k] && n < 48; k++)
-                file[n++] = (name[k] >= 'a' && name[k] <= 'z') || (name[k] >= 'A' && name[k] <= 'Z') || (name[k] >= '0' && name[k] <= '9') ? name[k] : '_';
-            if (!name[0]) file[n++] = '0' + (char)found;
-            for (const char *c = ".dat"; *c; c++) file[n++] = *c;
-            file[n] = 0;
-            FILE *f = fopen(NX2_F(file), "wb");
-            static u8 chunk[0x10000];
-            s64 done = 0;
-            Result r3 = 0;
-            while (f && done < (31 << 20)) {
-                u32 got = 0;
-                r3 = serviceDispatchOut(&att, 1, got, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out}, .buffers = {{chunk, sizeof chunk}});
-                if (R_FAILED(r3) || !got) break;
-                fwrite(chunk, 1, got, f);
-                done += got;
-            }
-            if (f) fclose(f);
-            fprintf(out, "  copied: %lld bytes to <folder>/%s%s (the last read: %x)\n", (long long)done, file, f ? "" : " (not made)", r3);
-        }
-        if (R_SUCCEEDED(rc)) serviceDispatch(&att, 4);
-        serviceClose(&att);
-    }
-    if (!found) {
-        fprintf(out, "attachments: the report's id is nowhere in the list; its first bytes:");
-        for (unsigned k = 0; k < 0x80; k++) fprintf(out, "%s%02x", k % 8 ? "" : " ", buf[k]);
-        fputc('\n', out);
+        for (unsigned i = 0; name[i] && name[i + 1] && name[i + 2]; i++)
+            if ((name[i] | 32) == 'l' && (name[i + 1] | 32) == 'o' && (name[i + 2] | 32) == 'g') log = 1;
+        if (log)
+            fprintf(out, "  a log: not copied\n");
+        else
+            copy_attachment(e, name, out);
     }
 }
 
