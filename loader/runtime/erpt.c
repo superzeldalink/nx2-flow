@@ -24,33 +24,47 @@
 // dump would say where the program was. The service's list is read as it comes, whatever its layout: an entry is wherever the
 // report's own id is, the attachment's id the 16 bytes after it, its name the first word after those (the entry's bytes are
 // written too, to see the layout by).
-static void attachments(Service *session, Service *mgr, const u8 *report_id, FILE *out) {
-    static u8 buf[0x1000];
+// (one way of asking for the list, on a manager of its own: a service of the console's closes a session it is sent a command it
+// doesn't know, or the arguments of which don't fit (0xf601 to all that follows on it, 2026-12-11), so each way gets a new one.
+// Only the two commands that list attachments are asked: the manager's others delete reports.)
+static Result list_way(Service *session, int way, const u8 *report_id, u8 *buf, u32 size, u32 *count) {
+    Service m;
+    Result rc = serviceDispatch(session, 1, .out_num_objects = 1, .out_objects = &m);
+    if (R_FAILED(rc)) return rc;
     struct {
         u8 id[16];
     } in;
     memcpy(in.id, report_id, 16);
+    memset(buf, 0, size);
+    *count = 0;
+    const u32 alias = SfBufferAttr_HipcMapAlias | SfBufferAttr_Out, autos = SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out;
+    switch (way) {
+    case 0: rc = serviceDispatchInOut(&m, 6, in, *count, .buffer_attrs = {alias}, .buffers = {{buf, size}}); break;
+    case 1: rc = serviceDispatchInOut(&m, 6, in, *count, .buffer_attrs = {autos}, .buffers = {{buf, size}}); break;
+    case 2: rc = serviceDispatchIn(&m, 6, in, .buffer_attrs = {alias}, .buffers = {{buf, size}}); break;
+    case 3: rc = serviceDispatchIn(&m, 5, in, .buffer_attrs = {alias}, .buffers = {{buf, size}}); break;
+    default: rc = serviceDispatchIn(&m, 5, in, .buffer_attrs = {autos}, .buffers = {{buf, size}}); break;
+    }
+    if (R_SUCCEEDED(rc) && way >= 2) *count = *(const u32 *)buf;
+    serviceClose(&m);
+    return rc;
+}
+
+static void attachments(Service *session, Service *mgr, const u8 *report_id, FILE *out) {
+    (void)mgr;
+    static u8 buf[0x1000];
+    static const char *const ways[] = {"6, a count and a mapped buffer", "6, a count and a buffer the service chooses", "6, a mapped buffer",
+                                       "5, a mapped buffer", "5, a buffer the service chooses"};
     u32 count = 0;
-    int how = 6;
-    memset(buf, 0, sizeof buf);
-    Result rc = serviceDispatchInOut(mgr, 6, in, count, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out}, .buffers = {{buf, sizeof buf}});
-    if (R_FAILED(rc)) {  // (the list's buffer of either kind the service may want)
-        fprintf(out, "attachments: the manager's list (6): %x\n", rc);
-        memset(buf, 0, sizeof buf);
-        rc = serviceDispatchInOut(mgr, 6, in, count, .buffer_attrs = {SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out}, .buffers = {{buf, sizeof buf}});
+    int how = -1;
+    for (int way = 0; way < 5 && how < 0; way++) {
+        const Result rc = list_way(session, way, report_id, buf, sizeof buf, &count);
+        fprintf(out, "attachments: the list asked by command %s: %x\n", ways[way], rc);
+        if (R_SUCCEEDED(rc)) how = way;
     }
-    if (R_FAILED(rc)) {
-        fprintf(out, "attachments: the manager's list (6, its buffer chosen by the service): %x\n", rc);
-        memset(buf, 0, sizeof buf);
-        how = 5;
-        rc = serviceDispatchIn(mgr, 5, in, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out}, .buffers = {{buf, sizeof buf}});
-        if (R_FAILED(rc)) {
-            fprintf(out, "attachments: the manager's list (5): %x\n", rc);
-            return;
-        }
-        count = *(const u32 *)buf;
-    }
-    fprintf(out, "attachments: %u, the list by the manager's command %d\n", count, how);
+    if (how < 0) return;
+    Result rc = 0;
+    fprintf(out, "attachments: %u, by the way above\n", count);
     unsigned found = 0;
     for (unsigned at = 0; at + 32 <= sizeof buf && found < 8; at += 4) {
         if (memcmp(buf + at, report_id, 16)) continue;
