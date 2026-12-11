@@ -547,10 +547,29 @@ static void relocate(unsigned k) {
         o->dynstr_size = m->dynstr_size;
         o->dynsym = (Sym *)nx2_host(m, m->dynsym);
         o->got = tag[DT_PLTGOT] ? (void **)nx2_host(m, tag[DT_PLTGOT]) : NULL;
-        o->prev = module_list.prev;
-        o->next = (ModuleObject *)&module_list;
-        module_list.prev->next = (ModuleObject *)o;
-        module_list.prev = (ModuleObject *)o;
+#ifdef NX2_LOADER
+        extern int nx2_compat;
+        if (nx2_compat) {
+            // For the Switch 2's code for Switch games (game.c), the list as the console's rtld keeps it: the word at +8 is the
+            // module after (the SDK and that code walk it from the list's +8, and the code's nn::ro::LookupNextSymbolForCompat
+            // looks for a name in the modules after its caller's: nnCompatThin's nnosInitialize finds the SDK's that way). The
+            // module's size, by which that code finds its caller's module (its base and size, +0x28 and +0xB8). (+0x20 stays 0:
+            // the code reads its own record's +0x20 to know the layout, and with a word there it took the older one, base at
+            // +0x20 and the caller's memory asked of the kernel, and found no module: it ended the program; emulator, 2026-12-12.)
+            // Only then: the games that run are left with the list as they have it.
+            o->size = m->end;
+            o->next = module_list.next;
+            o->prev = (ModuleObject *)&module_list;
+            ((ModuleObject20 *)module_list.next)->prev = (ModuleObject *)o;
+            module_list.next = (ModuleObject *)o;
+        } else
+#endif
+        {
+            o->prev = module_list.prev;
+            o->next = (ModuleObject *)&module_list;
+            module_list.prev->next = (ModuleObject *)o;
+            module_list.prev = (ModuleObject *)o;
+        }
     } else if (m->module_object >= m->data_off && m->module_object + sizeof(ModuleObject) <= m->end) {
         ModuleObject *o = (ModuleObject *)nx2_host(m, m->module_object);
         memset(o, 0, sizeof *o);
@@ -870,6 +889,49 @@ static u64 lookup(const char *name) {
     return (u64)v;
 }
 
+#ifdef NX2_LOADER
+// What the console's loader hands a program's start, after rtld (rtld passes its address to nn::init::Start, and the SDK's
+// nnosInitialize reads it when it is memory the program may write): the program's arguments (none here), and, at +8, where
+// the Switch 2's code for Switch games finds its settings (nnCompatThin's nnosInitialize, which takes the SDK's name and passes
+// the call on). The settings: up to 11 stretches of the game's modules where their SDK is named (each one's api_info; the code
+// reads "SDK MW+Nintendo+NintendoSdk_nnSdk-<version>" from them, and ends the program without it), then four words of flags
+// for graphics, movie, audio and the rest (0: none of the console's changes for a particular game). Read from that code,
+// 2026-12-12; the console's own were not seen (the dump's +8 was 0, with kaiHEN's code in rtld's place).
+static struct {
+    u32 allocated, arguments;
+    void *settings;
+    u8 reserved[0x10];
+    u8 arguments_and_argv[0x1000 - 0x20];
+} __attribute__((aligned(0x1000))) compat_start;
+static struct {
+    struct {
+        const void *at;
+        s32 size, pad;
+    } sdk_names[11];
+    s32 count, pad;
+    u64 graphics, movie, audio, misc;
+    u8 more[0x400];  // (room, as zeros, for what a later version reads past them)
+} compat_settings;
+static u64 compat_start_made(void) {
+    extern int nx2_compat;
+    extern u64 nx2_api_info[][2];
+    if (!nx2_compat) return 0;
+    for (unsigned k = 0; k < nx2_module_count && compat_settings.count < 11; k++) {
+        const char *n = nx2_modules[k].name;
+        if (!strncmp(n, "compat", 6) || !nx2_api_info[k][1]) continue;  // (the game's own modules: the compat code's name a later SDK)
+        compat_settings.sdk_names[compat_settings.count].at = nx2_host(&nx2_modules[k], nx2_api_info[k][0]);
+        compat_settings.sdk_names[compat_settings.count].size = (s32)nx2_api_info[k][1];
+        nx2_log("[compat] %s's SDK names: %u bytes at %p\n", n, nx2_api_info[k][1], (u64)compat_settings.sdk_names[compat_settings.count].at);
+        compat_settings.count++;
+    }
+    compat_start.allocated = sizeof compat_start;
+    compat_start.settings = &compat_settings;
+    nx2_log("[compat] the start is handed the program's arguments (none) and the settings (%u stretches, no flags) at %p\n",
+            (u64)compat_settings.count, (u64)&compat_start);
+    return (u64)&compat_start;
+}
+#endif
+
 // rtld's __rtld_start_app
 void nx2_start(u32 main_thread) {
     nx2_log_wait(1);
@@ -970,7 +1032,11 @@ void nx2_start(u32 main_thread) {
     if (sdk_start) {
         nx2_log("[start] nn::init::Start\n");
         nx2_svc_verbose(1);
+#ifdef NX2_LOADER
+        sdk_start(main_thread, compat_start_made(), handler_ready, initializers_then_watch, handler_ready);
+#else
         sdk_start(main_thread, 0, handler_ready, initializers_then_watch, handler_ready);
+#endif
         nx2_log("[start] nn::init::Start returned\n");
         nx2_exit();
     }

@@ -33,7 +33,7 @@ void nx2_log_flush(void);
 s64 nx2_zbic_to_zstd(const u8 *data, u64 size, u8 *out, u64 room);  // zbic.c
 
 // ---------------------------------------------------------------- what a port is built with
-#define MODULES 12
+#define MODULES 16
 char nx2_game_id[17] = "unknown";
 char nx2_game_display_version[16];
 u64 nx2_game_title_id;
@@ -52,6 +52,13 @@ unsigned nx2_module_count;
 int nx2_whole;
 static char home[40] = "/nx2-flow/unknown";
 static char module_names[MODULES][12];
+// The Switch 2's code for Switch games (system title 0400000000000837: compat0 nnCompatTrampoline, compat1 nnCompatThin,
+// compat2 nnCompat), loaded after a Switch game's main as the console's loader does, when the game's folder has a file "compat"
+// and the three are in sdmc:/nx2-flow/compat/ (made on the PC from the console's own memory, nx2-fit/adhoc/compat-2026-12-12).
+// They stand in for the SDK's graphics (nv::, nvn, nn::vi), whose service, nvdrv, no one serves on a Switch 2.
+int nx2_compat;
+// Each module's api_info (the NSO header's: where in the module, how long): the strings that name its SDK, which the compat code reads.
+u64 nx2_api_info[MODULES][2];
 static char modset[64];  // (game.cfg: the folder under modsets/ to lay over the game; empty: mods/)
 static char save[80] = "save";  // (game.cfg: the slot of saved data in use: "save", or "saves/<slot>")
 const char *nx2_game_save(void) { return save; }
@@ -438,6 +445,7 @@ static void ips_log_cb(const char *rel_path, Nx2IpsStatus status, const Nx2IpsRe
     }
 }
 
+static int module_load_nso(unsigned k, const char *name, u8 *nso, u64 nso_size, const char *home);
 // One module, from its file in the NUP: its image in memory (the bss not there), and the row of each table a port has for it.
 static int module_load(unsigned k, const char *name, u64 file, const char *home) {
     const NupFile f = nup_file(file);
@@ -459,6 +467,37 @@ static int module_load(unsigned k, const char *name, u64 file, const char *home)
         nx2_big_free(nso);
         return -1;
     }
+    return module_load_nso(k, name, nso, f.size, home);
+}
+// One module from a file of the card: an NSO kept as one Zstandard frame (the compat modules).
+static int module_load_card(unsigned k, const char *name, const char *path, const char *home) {
+    FILE *in = fopen(path, "rb");
+    if (!in) {
+        nx2_log("[game] %s: %s isn't there\n", name, path);
+        return -1;
+    }
+    fseek(in, 0, SEEK_END);
+    const long packed_size = ftell(in);
+    fseek(in, 0, SEEK_SET);
+    u8 *packed = packed_size > 0 ? nx2_big_alloc((u64)packed_size, 0) : NULL;
+    const int got = packed && fread(packed, 1, (size_t)packed_size, in) == (size_t)packed_size;
+    fclose(in);
+    const unsigned long long size = got ? ZSTD_getFrameContentSize(packed, (size_t)packed_size) : ZSTD_CONTENTSIZE_ERROR;
+    u8 *nso = size >= 0x100 && size <= (512ull << 20) ? nx2_big_alloc(size, 0) : NULL;
+    const int read = nso && ZSTD_decompress(nso, size, packed, (size_t)packed_size) == size ? 0 : -1;
+    nx2_big_free(packed);
+    if (read || memcmp(nso, "NSO0", 4)) {
+        nx2_log("[game] %s: %s isn't a module's file kept as Zstandard (%u KB)\n", name, path, (u64)packed_size >> 10);
+        nx2_big_free(nso);
+        return -1;
+    }
+    return module_load_nso(k, name, nso, size, home);
+}
+// (the bytes of one: the NSO, read whole; freed here)
+static int module_load_nso(unsigned k, const char *name, u8 *nso, u64 nso_size, const char *home) {
+    const struct {
+        u64 size;
+    } f = {nso_size};
     const u32 flags = r32(nso + 0x0C);
     u64 mem[3], size[3];
     for (int s = 0; s < 3; s++) mem[s] = r32(nso + 0x10 + s * 0x10 + 4), size[s] = r32(nso + 0x10 + s * 0x10 + 8);
@@ -504,6 +543,8 @@ static int module_load(unsigned k, const char *name, u64 file, const char *home)
     memcpy(build_id, nso + 0x40, sizeof build_id);
     const u64 bss_size = r32(nso + 0x3C), dynstr_off = r32(nso + 0x90), dynstr_size = r32(nso + 0x94), dynsym_off = r32(nso + 0x98),
               dynsym_size = r32(nso + 0x9C);
+    nx2_api_info[k][0] = r32(nso + 0x8C) && mem[1] + r32(nso + 0x88) + r32(nso + 0x8C) <= mem[1] + size[1] ? mem[1] + r32(nso + 0x88) : 0;
+    nx2_api_info[k][1] = nx2_api_info[k][0] ? r32(nso + 0x8C) : 0;
     nx2_big_free(nso);
     char bid_hex[65];
     nx2_ips_format_build_id(build_id, bid_hex);
@@ -1764,11 +1805,27 @@ int nx2_game_open(const char *path) {
         nx2_log("[game] %s: the game %s, of %u package(s); its folder is sdmc:%s\n", path, nx2_game_id, (u64)count, home);
 
     static const char *const order[] = {"main", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "subsdk4", "subsdk5", "subsdk6", "subsdk7", "subsdk8", "subsdk9", "sdk"};
+    {
+        char want[96];
+        snprintf(want, sizeof want, "sdmc:%s/compat", home);
+        FILE *c = fopen(want, "rb");
+        if (c) fclose(c), nx2_compat = 1;
+    }
     for (u32 k = 0; k < sizeof order / sizeof *order; k++) {
         const s64 file = nup_find(with_code.exefs, order[k]);
         if (file < 0) continue;
         if (nx2_module_count >= MODULES || module_load(nx2_module_count, order[k], (u64)file, home)) return -1;
         nx2_module_count++;
+        if (k || !nx2_compat) continue;
+        // (after main, where the console's loader puts them: before the subsdks and the SDK, whose names they take over)
+        static const char *const compat[] = {"compat0", "compat1", "compat2"};
+        for (u32 j = 0; j < 3; j++) {
+            char path[96];
+            snprintf(path, sizeof path, "sdmc:/nx2-flow/compat/%s.nso.zst", compat[j]);
+            if (nx2_module_count >= MODULES || module_load_card(nx2_module_count, compat[j], path, home)) return -1;
+            nx2_module_count++;
+        }
+        nx2_log("[game] the Switch 2's code for Switch games is loaded after main (<folder>/compat)\n");
     }
     nx2_whole = (int)nx2_module_count;
     {  // (the loader service maps eight images for a program, this one's own among them: the modules that needn't be whole are

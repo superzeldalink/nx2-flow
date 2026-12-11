@@ -421,6 +421,13 @@ static int applet_ipc(u8 *m, u32 *h, u32 type, u32 cmd) {
         nx2_ipc_answer(m, 0, NULL, 0, applet_proxy);
         return 1;
     }
+    // (The Switch 2's code for Switch games opens its own object of the applet service with command 2000:
+    // IApplicationProxyServiceForNxCompat's, an INxCompatApplicationFunctions, and ends the program when refused (emulator,
+    // 2026-12-12). Civ VII is such a game: the system's to answer, on the host library's session, as the other objects are.)
+    if (kind == 1 && object == APPLET_ROOT && cmd == 2000) {
+        nx2_log("[applet] command 2000 of the applet session itself (the Switch 2's code for Switch games): sent on to the system\n");
+        return 0;
+    }
     if (kind == 1 && object == APPLET_ROOT) {  // nothing else of the session's own object is sent to the system
         nx2_log("[applet] command %u of the applet session itself isn't one this port knows: refused\n", (u64)cmd);
         nx2_ipc_answer(m, 0x3E880, NULL, 0, 0);
