@@ -1162,8 +1162,19 @@ static u32 packed_read(u32 rom_idx, u32 file, u64 offset, u8 *to, u64 size) {
     return 0x2EE202;
 }
 
-// A read of an image: from the header, from a file's bytes wherever they are, from the tables; nothing where there is nothing.
+// <folder>/slowread "<MB a second> <us a read>" (loader.c reads it): each read of the game's own files takes as long as at that
+// speed. For the PC, where the emulated processor is slow and its reads fast: a console reads its card while the game runs at its
+// own speed (Bananza's loading thread in reads 60% of the time on the console, near none in the emulator; 2026-12-11).
+u32 nx2_slowread_mbps, nx2_slowread_us;
+static u32 rom_image_read_now(u32 which, u64 offset, u8 *to, u64 size, u64 *got);
 static u32 rom_image_read(u32 which, u64 offset, u8 *to, u64 size, u64 *got) {
+    const u32 rc = rom_image_read_now(which, offset, to, size, got);
+    if (nx2_slowread_mbps) svcSleepThread((s64)nx2_slowread_us * 1000 + (s64)(*got * 1000 / nx2_slowread_mbps));
+    return rc;
+}
+
+// A read of an image: from the header, from a file's bytes wherever they are, from the tables; nothing where there is nothing.
+static u32 rom_image_read_now(u32 which, u64 offset, u8 *to, u64 size, u64 *got) {
     *got = 0;
     if (which >= rom_count) return 0x2EE202;
     const Rom *r = &roms[which];

@@ -933,6 +933,17 @@ void nx2_start(u32 main_thread) {
         }
     }
 #endif
+    {  // (<folder>/slowread: the game's own reads made as slow as a console's card, for the PC: game.c)
+        FILE *slow = fopen(NX2_F("slowread"), "rb");
+        if (slow) {
+            extern u32 nx2_slowread_mbps, nx2_slowread_us;
+            unsigned mbps = 0, us = 0;
+            if (fscanf(slow, "%u %u", &mbps, &us) >= 1) nx2_slowread_mbps = mbps, nx2_slowread_us = us;
+            fclose(slow);
+            nx2_log("[rom] <folder>/slowread is there: each read of the game's own files takes as long as at %u MB a second, and %u us more\n",
+                    (u64)nx2_slowread_mbps, (u64)nx2_slowread_us);
+        }
+    }
     {  // (<folder>/nowatch: no looks at all, for a game the looking itself may end)
         FILE *off = fopen(NX2_F("nowatch"), "rb");
         if (off) fclose(off);
