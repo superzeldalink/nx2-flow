@@ -149,10 +149,9 @@ static void attachments(Service *session, Service *mgr, const u8 *report_id, FIL
         int log = 0;
         for (unsigned i = 0; name[i] && name[i + 1] && name[i + 2]; i++)
             if ((name[i] | 32) == 'l' && (name[i + 1] | 32) == 'o' && (name[i + 2] | 32) == 'g') log = 1;
-        if (log)
-            fprintf(out, "  a log: not copied\n");
-        else
-            copy_attachment(e, report_id, name, out);
+        // (the crash dump came whole on 2026-12-11, and is encrypted for Nintendo (findings.md): no longer copied; a log never is)
+        (void)copy_attachment;
+        fprintf(out, log ? "  a log: not copied\n" : "  not copied (a crash dump is encrypted: findings.md)\n");
     }
 }
 
