@@ -1,0 +1,247 @@
+// texhalf.c: a Switch 2 game's textures without their largest level, made so as the game loads them (<folder>/texhalf).
+//
+// For a game whose texture pool is too small on this console (Ocarina of Time: its pool full right after a save is loaded,
+// in the emulator with the console's memory; actors went missing and a load failed). The game reads a texture file (BNTX 4.1.1,
+// platform "Ounc") into memory, has the SDK relocate it (nn::util::RelocationTable::Relocate), and only then reads its textures'
+// descriptions to take room in its pool and copy them there. The import is answered here: before the SDK's own runs, each plain
+// 2D texture of the file whose sides are both min_side or more loses its largest level, in place.
+//
+// In the GPU's block-linear form, level 1 of a W x H texture is laid exactly as level 0 of a W/2 x H/2 one (each level's block
+// height is the base's, made smaller for small levels), so the smaller texture is the old one's bytes from level 1 on. Only
+// its description changes (size, levels, block height, its levels' places), the data is moved down over the level taken out,
+// and the file's relocation table follows the data's new end. A file is changed only when every texture in it is laid exactly
+// as this model says (its table of levels and its size); a file that isn't is left as it is. The same as
+// nx2-fit/adhoc/oot-2026-12-11/texmip.py, which made the files the emulator showed right (the title) and that halved the pool's
+// use at the first scene; the workspace's nx2-fit/adhoc/oot-2026-12-11/texhalf_test.py checks this against that, file by file.
+//
+// The SDK may relocate a file again after unrelocating it: a file done here is marked in its relocation table's word at +0x0C,
+// which the SDK's Relocate and Unrelocate don't read (they read +4, +8 and the sections from +0x10), and isn't done twice.
+//
+// <folder>/texhalf: on. Its text may give the smallest side that is cut (default 512).
+// The calls run on the game's threads: no C library there (see log.c); only loops of this file's own and nx2_log.
+#ifdef NX2_TEXHALF_TEST  // (built on the PC by the workspace's texhalf_test.py: the file's work alone)
+#include <stddef.h>
+#include <stdint.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#else
+#include <switch.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nx2.h"
+#endif
+
+#define SIG_BNTX 0x58544E42u  // "BNTX"
+#define SIG_OUNC 0x636E754Fu  // "Ounc"
+#define SIG_BRTD 0x44545242u  // "BRTD"
+#define SIG_BRTI 0x49545242u  // "BRTI"
+#define SIG_RLT 0x544C525Fu   // "_RLT"
+#define MARK 0x464C4148u      // "HALF": done here
+#define MOST 64               // textures in one file, at most (more: the file is left as it is)
+
+__attribute__((unused)) static u32 min_side = 512;
+__attribute__((unused)) static void (*sdk_relocate)(void *table);
+__attribute__((unused)) static u64 files_done, textures_done, before_bytes, after_bytes, files_left;
+
+static u16 r16(const u8 *p) { return (u16)(p[0] | p[1] << 8); }
+static u32 r32(const u8 *p) { return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24; }
+static u64 r64(const u8 *p) { return r32(p) | (u64)r32(p + 4) << 32; }
+static void w16(u8 *p, u32 v) { p[0] = (u8)v, p[1] = (u8)(v >> 8); }
+static void w32(u8 *p, u32 v) { p[0] = (u8)v, p[1] = (u8)(v >> 8), p[2] = (u8)(v >> 16), p[3] = (u8)(v >> 24); }
+static void w64(u8 *p, u64 v) { w32(p, (u32)v), w32(p + 4, (u32)(v >> 32)); }
+static u64 cdiv(u64 a, u64 b) { return (a + b - 1) / b; }
+static u64 align_up(u64 a, u64 b) { return cdiv(a, b) * b; }
+
+// (the loops below are ours, not memmove's: the compiler is told not to make library calls of them)
+__attribute__((optimize("no-tree-loop-distribute-patterns"))) static void move_down(u8 *to, const u8 *from, u64 n) {
+    if (to == from) return;
+    u64 k = 0;
+    if ((((u64)to | (u64)from) & 7) == 0)
+        for (; k + 8 <= n; k += 8) *(u64 *)(to + k) = *(const u64 *)(from + k);
+    for (; k < n; k++) to[k] = from[k];
+}
+__attribute__((optimize("no-tree-loop-distribute-patterns"))) static void zero(u8 *to, u64 n) {
+    for (u64 k = 0; k < n; k++) to[k] = 0;
+}
+
+// a format (its number >> 8): bytes of a block, the block's width and height in texels; 0 if not one known here
+static int format(u32 fmt, u32 *bpb, u32 *bw, u32 *bh) {
+    static const u8 astc[][2] = {{4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {8, 5}, {8, 6}, {8, 8}, {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12}};
+    const u32 t = fmt >> 8;
+    *bw = *bh = 1;
+    switch (t) {
+    case 0x02: *bpb = 1; return 1;
+    case 0x07: case 0x09: case 0x0a: *bpb = 2; return 1;
+    case 0x0b: case 0x0c: case 0x0e: case 0x0f: *bpb = 4; return 1;
+    case 0x1a: case 0x1d: *bpb = 8, *bw = *bh = 4; return 1;
+    case 0x1b: case 0x1c: case 0x1e: case 0x1f: case 0x20: *bpb = 16, *bw = *bh = 4; return 1;
+    }
+    if (t >= 0x2d && t <= 0x3a) {
+        *bpb = 16, *bw = astc[t - 0x2d][0], *bh = astc[t - 0x2d][1];
+        return 1;
+    }
+    return 0;
+}
+
+static u32 level_bhl(u32 bh, u32 h, u32 l, u32 bhl) {
+    const u32 hl = (h >> l) ? (h >> l) : 1;
+    const u64 rows = cdiv(hl, bh);
+    while (bhl > 0 && cdiv(rows, 8) <= (1u << (bhl - 1))) bhl--;
+    return bhl;
+}
+static u64 level_size(u32 bpb, u32 bw, u32 bh, u32 w, u32 h, u32 l, u32 bhl) {
+    const u32 wl = (w >> l) ? (w >> l) : 1, hl = (h >> l) ? (h >> l) : 1;
+    return align_up(cdiv(wl, bw) * bpb, 64) * align_up(cdiv(hl, bh), 8u << level_bhl(bh, h, l, bhl));
+}
+
+typedef struct {
+    u8 *brti;
+    u32 mips, fmt, w, h, bhl, size, alignment, cut;
+    u64 mipat, first;  // the table of its levels' places; where its data begins
+} Tex;
+
+// The file at f, before its relocation: its textures made smaller where they may be. -> the relocation table's new place, or
+// null when nothing was changed (then nothing was written).
+u8 *nx2_texhalf_file(u8 *f, u32 smallest) {
+    if (r32(f) != SIG_BNTX || r32(f + 4) != 0 || r32(f + 0x20) != SIG_OUNC || (r16(f + 0x14) & 1)) return NULL;
+    const u32 rlt = r32(f + 0x18), fsize = r32(f + 0x1c);
+    if (rlt < 0x40 || rlt + 0x40 > fsize || r32(f + rlt) != SIG_RLT || r32(f + rlt + 0xc) == MARK) return NULL;
+    const u32 count = r32(f + 0x24);
+    const u64 info = r64(f + 0x28), brtd = r64(f + 0x30);
+    if (!count || count > MOST || info + 8ull * count > rlt || brtd + 0x10 > rlt || r32(f + brtd) != SIG_BRTD) return NULL;
+    if (r32(f + rlt + 4) != rlt || r32(f + rlt + 8) != 2 || r32(f + rlt + 0x10 + 0x18 + 8) != brtd || brtd + r64(f + brtd + 8) != rlt) return NULL;
+    const u64 data0 = brtd + 0x10;
+    Tex t[MOST];
+    u32 order[MOST];
+    for (u32 i = 0; i < count; i++) {
+        const u64 o = r64(f + info + 8ull * i);
+        if (o + 0xa0 > brtd || r32(f + o) != SIG_BRTI) return NULL;
+        u8 *b = f + o;
+        Tex *x = &t[i];
+        x->brti = b, x->mips = r16(b + 0x16), x->fmt = r32(b + 0x1c), x->w = r32(b + 0x24), x->h = r32(b + 0x28), x->bhl = r32(b + 0x34);
+        x->size = r32(b + 0x50), x->alignment = r32(b + 0x54), x->mipat = r64(b + 0x70), x->cut = 0;
+        u32 bpb, bw, bh;
+        // (laid as the model says: one layer, one depth, its levels one after another from the first, their sum its size)
+        if (!x->mips || x->mips > 17 || x->mipat + 8ull * x->mips > brtd || !format(x->fmt, &bpb, &bw, &bh) || r32(b + 0x2c) != 1 || r32(b + 0x30) != 1)
+            return NULL;
+        x->first = r64(f + x->mipat);
+        u64 at = x->first;
+        for (u32 k = 0; k < x->mips; k++) {
+            if (r64(f + x->mipat + 8ull * k) != at) return NULL;
+            at += level_size(bpb, bw, bh, x->w, x->h, k, x->bhl);
+        }
+        if (at - x->first != x->size || x->alignment > 0x200) return NULL;
+        // (cut: a plain 2D texture, block-linear, one sample, of more than one level, both sides at least the smallest cut)
+        x->cut = b[0x11] == 2 && r32(b + 0x5c) == 1 && r16(b + 0x12) == 0 && r32(b + 0x18) == 1 && x->mips >= 2 && x->w >= smallest && x->h >= smallest;
+        order[i] = i;
+    }
+    for (u32 i = 1; i < count; i++)  // (by where their data is)
+        for (u32 j = i; j > 0 && t[order[j]].first < t[order[j - 1]].first; j--) {
+            const u32 s = order[j];
+            order[j] = order[j - 1], order[j - 1] = s;
+        }
+    u64 at = data0;
+    u32 any = 0;
+    for (u32 i = 0; i < count; i++) {
+        const Tex *x = &t[order[i]];
+        if (align_up(at, x->alignment ? x->alignment : 1) != x->first) return NULL;
+        at = x->first + x->size;
+        any |= x->cut;
+    }
+    if (align_up(at, 0x1000) != rlt || !any) return NULL;
+    // The checks have passed: from here the file is written. The data is moved down, one texture after another.
+    u64 pos = data0;
+    u64 before = 0, after = 0, cuts = 0;
+    for (u32 i = 0; i < count; i++) {
+        Tex *x = &t[order[i]];
+        u8 *b = x->brti;
+        const u64 start = align_up(pos, x->alignment ? x->alignment : 1);
+        zero(f + pos, start - pos);
+        u32 bpb = 1, bw = 1, bh = 1;
+        format(x->fmt, &bpb, &bw, &bh);
+        if (x->cut) {
+            const u64 first_level = level_size(bpb, bw, bh, x->w, x->h, 0, x->bhl);
+            const u32 w = (x->w >> 1) ? (x->w >> 1) : 1, h = (x->h >> 1) ? (x->h >> 1) : 1, mips = x->mips - 1;
+            const u32 bhl = level_bhl(bh, x->h, 1, x->bhl);
+            const u64 n = x->size - first_level;
+            move_down(f + start, f + x->first + first_level, n);
+            w16(b + 0x16, mips);
+            w32(b + 0x24, w), w32(b + 0x28, h), w32(b + 0x2c, 1);
+            w32(b + 0x34, bhl);
+            w32(b + 0x50, (u32)n);
+            u64 a = start;
+            for (u32 k = 0; k < x->mips; k++) {
+                w64(f + x->mipat + 8ull * k, k < mips ? a : 0);
+                if (k < mips) a += level_size(bpb, bw, bh, w, h, k, bhl);
+            }
+            before += x->size, after += n, cuts++;
+            pos = start + n;
+        } else {
+            move_down(f + start, f + x->first, x->size);
+            for (u32 k = 0; k < x->mips; k++) w64(f + x->mipat + 8ull * k, r64(f + x->mipat + 8ull * k) - x->first + start);
+            pos = start + x->size;
+        }
+    }
+    const u64 new_rlt = align_up(pos, 0x1000);
+    zero(f + pos, new_rlt - pos);
+    move_down(f + new_rlt, f + rlt, fsize - rlt);
+    u8 *r = f + new_rlt;
+    w32(r + 4, (u32)new_rlt);
+    w32(r + 0x10 + 0x18 + 0xc, (u32)(new_rlt - brtd));  // (section 1, the BRTD on: its size)
+    w32(r + 0xc, MARK);
+    w64(f + brtd + 8, new_rlt - brtd);
+    w32(f + 0x18, (u32)new_rlt);
+    w32(f + 0x1c, (u32)(new_rlt + (fsize - rlt)));
+#ifndef NX2_TEXHALF_CAVE  // (built into a game's own code for the emulator, whose pages there can't be written: no counts)
+    __atomic_add_fetch(&textures_done, cuts, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&before_bytes, before, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&after_bytes, after, __ATOMIC_RELAXED);
+#else
+    (void)before, (void)after, (void)cuts;
+#endif
+    return r;
+}
+
+#ifndef NX2_TEXHALF_TEST
+static void relocate(void *table) {
+    u8 *t = (u8 *)table;
+    if (r32(t) == SIG_RLT) {
+        u8 *moved = nx2_texhalf_file(t - r32(t + 4), min_side);
+        if (moved) {
+            t = moved;
+            const u64 n = __atomic_add_fetch(&files_done, 1, __ATOMIC_RELAXED);
+            if (n <= 3 || n % 1000 == 0)
+                nx2_log("[texhalf] %u files, %u textures made smaller: %u MB of them -> %u MB (%u texture files left as they were)\n", n,
+                        __atomic_load_n(&textures_done, __ATOMIC_RELAXED), __atomic_load_n(&before_bytes, __ATOMIC_RELAXED) >> 20,
+                        __atomic_load_n(&after_bytes, __ATOMIC_RELAXED) >> 20, __atomic_load_n(&files_left, __ATOMIC_RELAXED));
+        } else if (r32(t - r32(t + 4)) == SIG_BNTX) {
+            __atomic_add_fetch(&files_left, 1, __ATOMIC_RELAXED);
+        }
+    }
+    sdk_relocate(t);
+}
+
+void *nx2_texhalf_override(const char *name) {
+    if (strcmp(name, "_ZN2nn4util15RelocationTable8RelocateEv")) return NULL;
+    // (asked as the modules are bound: the C library may run here)
+    FILE *f = fopen(nx2_file("texhalf"), "rb");
+    if (!f) return NULL;
+    char text[32] = {0};
+    fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    const unsigned long side = strtoul(text, NULL, 10);
+    if (side >= 16 && side <= 16384) min_side = (u32)side;
+    sdk_relocate = (void (*)(void *))nx2_symbol(name);
+    if (!sdk_relocate) {
+        nx2_log("[texhalf] <folder>/texhalf is there, but no module defines %s: textures are left as they are\n", name);
+        return NULL;
+    }
+    nx2_log("[texhalf] <folder>/texhalf is there: textures of both sides %u or more lose their largest level as the game loads them\n", (u64)min_side);
+    return (void *)relocate;
+}
+#endif
