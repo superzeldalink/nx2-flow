@@ -228,6 +228,21 @@ static int name_at(const unsigned char *b, unsigned n, unsigned at, unsigned *fr
     return 1;
 }
 
+// The value of the field of exactly that name, if it is a whole number of 0 or more: 1 and *out; else 0.
+int nx2_report_uint(const unsigned char *b, unsigned n, const char *want, unsigned long long *out) {
+    const unsigned wl = (unsigned)strlen(want);
+    for (unsigned at = 0; at < n; at++) {
+        unsigned from, len;
+        if (!name_at(b, n, at, &from, &len) || len != wl || memcmp(b + from, want, wl)) continue;
+        rd r = {b, n, from + len};
+        item v;
+        if (!head(&r, &v)) continue;
+        if (v.kind == K_UINT) return *out = v.u, 1;
+        if (v.kind == K_INT && v.i >= 0) return *out = (unsigned long long)v.i, 1;
+    }
+    return 0;
+}
+
 // Writes the report's fields to f; the number of fields found.
 int nx2_report_fields(const unsigned char *b, unsigned n, FILE *f) {
     static char names[16384];

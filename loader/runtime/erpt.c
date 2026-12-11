@@ -184,6 +184,14 @@ int nx2_erpt_last(char *to, size_t size, s64 from, s64 to_time) {
             u32 got = 0;
             if (R_SUCCEEDED(serviceDispatchIn(&rep, 0, in)) &&
                 R_SUCCEEDED(serviceDispatchOut(&rep, 1, got, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out}, .buffers = {{head, sizeof head}}))) {
+                // (A report of a program that had lived for less time than this run lasted is another run's: each game's run is the
+                // same program, Civ VII's, in the console's reports. The time a report is written can come minutes after the fault
+                // (Bananza's of 19:05 fell in OoT's run of 19:08-19:12 and was taken for it, 2026-12-11). The program's life counts
+                // its time in the menus before the game, so it is longer than the run, never shorter: 30 s of the clocks' slack.)
+                int nx2_report_uint(const unsigned char *b, unsigned n, const char *want, unsigned long long *out);
+                unsigned long long alive = 0;
+                const s64 lasted = from && to_time > from ? to_time - from : 0;
+                if (lasted && nx2_report_uint(head, got, "ApplicationAliveTime", &alive) && (s64)alive + 30 < lasted) got = 0;
                 for (u32 at = 0; at + 24 < got; at++) {
                     if (memcmp(head + at, "ErrorCode", 9) || (head[at + 9] & 0xE0) != 0xA0) continue;
                     const u32 len = head[at + 9] & 31;
