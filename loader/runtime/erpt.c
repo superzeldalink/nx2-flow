@@ -50,9 +50,11 @@ static Result list_way(Service *session, int way, const u8 *report_id, u8 *buf, 
     return rc;
 }
 
-// One attachment to <folder>/report-<name>.dat, 31 MB of it at most, on sessions of its own (a way the service doesn't take
-// closes the session): read into a mapped buffer, and if nothing came so, into one the service chooses.
-static void copy_attachment(const u8 *id, const char *name, FILE *out) {
+// One attachment to <folder>/report-<name>.dat, 31 MB of it at most. Its opening by the attachment's id alone (as on a Switch
+// before 20.0.0) closed the session (0xf601, 2026-12-11); the list no longer holds the report's id in its entries, so it may want
+// both: three ways of opening, then two of reading, each try on sessions of its own (a way the service doesn't take closes the
+// session). Its size isn't asked (a command that may have changed as well): read until nothing comes.
+static void copy_attachment(const u8 *id, const u8 *report_id, const char *name, FILE *out) {
     char file[64];
     unsigned n = 0;
     for (const char *c = "report-"; *c; c++) file[n++] = *c;
@@ -60,48 +62,57 @@ static void copy_attachment(const u8 *id, const char *name, FILE *out) {
         file[n++] = (name[k] >= 'a' && name[k] <= 'z') || (name[k] >= 'A' && name[k] <= 'Z') || (name[k] >= '0' && name[k] <= '9') ? name[k] : '_';
     for (const char *c = ".dat"; *c; c++) file[n++] = *c;
     file[n] = 0;
+    static const char *const opens[] = {"the report's id, then the attachment's", "the attachment's id, then the report's", "the attachment's id alone"};
     static u8 chunk[0x10000];
-    for (int way = 0; way < 2; way++) {
-        Service s, att;
-        Result rc = smGetService(&s, "erpt:r");
-        if (R_FAILED(rc)) {
-            fprintf(out, "  the reports' service: %x\n", rc);
-            return;
-        }
-        rc = serviceDispatch(&s, 2, .out_num_objects = 1, .out_objects = &att);
-        if (R_FAILED(rc)) {
-            fprintf(out, "  the attachment service: %x\n", rc);
-            serviceClose(&s);
-            return;
-        }
-        struct {
-            u8 id[16];
-        } in;
-        memcpy(in.id, id, 16);
-        rc = serviceDispatchIn(&att, 0, in);
-        s64 length = 0;
-        const Result r2 = R_SUCCEEDED(rc) ? serviceDispatchOut(&att, 5, length) : rc;
-        fprintf(out, "  opened: %x; its size: %x, %lld bytes\n", rc, r2, (long long)length);
-        s64 done = 0;
-        if (R_SUCCEEDED(rc)) {
-            FILE *f = fopen(NX2_F(file), "wb");
-            Result r3 = 0;
-            while (f && done < (31 << 20)) {
-                u32 got = 0;
-                r3 = way ? serviceDispatchOut(&att, 1, got, .buffer_attrs = {SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out}, .buffers = {{chunk, sizeof chunk}})
-                         : serviceDispatchOut(&att, 1, got, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out}, .buffers = {{chunk, sizeof chunk}});
-                if (R_FAILED(r3) || !got) break;
-                fwrite(chunk, 1, got, f);
-                done += got;
+    for (int how = 0; how < 3; how++) {
+        for (int way = 0; way < 2; way++) {
+            Service s, att;
+            Result rc = smGetService(&s, "erpt:r");
+            if (R_FAILED(rc)) {
+                fprintf(out, "  the reports' service: %x\n", rc);
+                return;
             }
-            if (f) fclose(f);
-            fprintf(out, "  read into %s: %lld bytes to <folder>/%s%s (the last read: %x)\n", way ? "a buffer the service chooses" : "a mapped buffer",
-                    (long long)done, file, f ? "" : " (not made)", r3);
-            serviceDispatch(&att, 4);
+            rc = serviceDispatch(&s, 2, .out_num_objects = 1, .out_objects = &att);
+            if (R_FAILED(rc)) {
+                fprintf(out, "  the attachment service: %x\n", rc);
+                serviceClose(&s);
+                return;
+            }
+            struct {
+                u8 a[16], b[16];
+            } two;
+            struct {
+                u8 a[16];
+            } one;
+            memcpy(two.a, how ? id : report_id, 16);
+            memcpy(two.b, how ? report_id : id, 16);
+            memcpy(one.a, id, 16);
+            rc = how < 2 ? serviceDispatchIn(&att, 0, two) : serviceDispatchIn(&att, 0, one);
+            s64 done = 0;
+            Result r3 = rc;
+            if (R_SUCCEEDED(rc)) {
+                FILE *f = fopen(NX2_F(file), "wb");
+                while (f && done < (31 << 20)) {
+                    u32 got = 0;
+                    r3 = way ? serviceDispatchOut(&att, 1, got, .buffer_attrs = {SfBufferAttr_HipcAutoSelect | SfBufferAttr_Out}, .buffers = {{chunk, sizeof chunk}})
+                             : serviceDispatchOut(&att, 1, got, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out}, .buffers = {{chunk, sizeof chunk}});
+                    if (R_FAILED(r3) || !got) break;
+                    fwrite(chunk, 1, got, f);
+                    done += got;
+                }
+                if (f) fclose(f);
+                serviceDispatch(&att, 4);
+            }
+            fprintf(out, "  opened by %s: %x", opens[how], rc);
+            if (R_SUCCEEDED(rc))
+                fprintf(out, "; read into %s: %lld bytes to <folder>/%s (the last read: %x)", way ? "a buffer the service chooses" : "a mapped buffer",
+                        (long long)done, file, r3);
+            fputc('\n', out);
+            serviceClose(&att);
+            serviceClose(&s);
+            if (done > 0) return;
+            if (R_FAILED(rc)) break;  // (not opened so: the next way of opening)
         }
-        serviceClose(&att);
-        serviceClose(&s);
-        if (done > 0 || R_FAILED(rc)) return;
     }
 }
 
@@ -141,7 +152,7 @@ static void attachments(Service *session, Service *mgr, const u8 *report_id, FIL
         if (log)
             fprintf(out, "  a log: not copied\n");
         else
-            copy_attachment(e, name, out);
+            copy_attachment(e, report_id, name, out);
     }
 }
 
