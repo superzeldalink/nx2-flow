@@ -1,0 +1,254 @@
+// The recorder (<folder>/recorder): where each of the game's threads is, a hundred times a second, and the game's graphics calls as
+// they begin and end, kept on the card in <folder>/recorder.dat as the game runs. A Switch 2 ends a program at a fault with no word
+// to it (the retail kernel hands no fault to the program: findings.md), and the log says only what was known some moments before;
+// this keeps the last minute or so of where every busy thread was, written every 50 ms, so what is in the file when the game ends
+// is where it was at most that long before. Bananza ends at the same place each time on the console and not on the PC
+// (2026-12-11): this is for that.
+//
+// How. A thread of the port's, on core 3 (the game's threads are on 0 to 2, the heap reader on 4), every 10 ms: asks the kernel how
+// long each of the game's threads has run (GetInfo ThreadTickCount, which stops nothing); a thread that ran since the last look, or
+// was outside a wait at it, is stopped for an instant, its registers and three callers read and it is let go (as the loader's watch
+// does the main thread's); every thread so every 200 ms. A kernel that tells nothing of the others' running (the PC's emulator):
+// every thread every 50 ms. The calls of the
+// game's graphics driver that nvnwatch.c keeps in its ring (each one's beginning and end) are copied in too. The file is 8 MB, made
+// so at the start and written over in turn: records of 48 bytes after a page of what is needed to read them (tools/recorder.py).
+#ifdef __SWITCH2__
+#include <stdio.h>
+#include <string.h>
+
+#include <switch.h>
+
+#include "nx2.h"
+void nx2_log(const char *fmt, ...);
+extern u32 nx2_main_handle;
+
+enum {
+    HEAD = 0x1000,
+    REC = 64,
+    FILE_BYTES = 8 << 20,
+    RECS = (FILE_BYTES - HEAD) / REC,
+    BATCH = 4096,           // records kept between two writes
+    EVERY_US = 10000,       // a look
+    WRITE_EVERY = 5,        // looks between two writes
+    MODULES = 32,
+    MARKS_PER_LOOK = 16,  // the newest graphics calls kept of each look's (a game loading makes thousands a second)
+    WATCHED = 24,  // (nvnwatch.c's)
+};
+const char *nx2_nvn_watched_name(u32 k);  // (nvnwatch.c)
+typedef struct {
+    u32 ms;
+    u16 kind, slot;  // kind 1; slot 0: the main thread, k + 1: the game's thread k + 1 (svc.c's count)
+    u32 ran_us;      // how long it ran since the last look (0: the kernel doesn't say)
+    u16 svc, pad;    // the system call it is in (0xFFFF: none)
+    // where it is; lr is the game's own where it is in a system call (the loader's entry keeps it on the stack); then three callers
+    // up the game's chain of frames, read from its stack while it is stopped
+    u64 pc, lr, sp, from[3];
+} Sample;
+typedef struct {
+    u32 ms;
+    u16 kind, what;  // kind 2; what, call, phase, thread, a, b, r: nvnwatch.c's mark
+    u32 call;
+    u16 phase, pad;
+    u64 thread, a, b, r, pad2[2];
+} Mark;
+_Static_assert(sizeof(Sample) == REC && sizeof(Mark) == REC, "a record is 64 bytes");
+extern char nx2_svc_stubs[];  // (svc_entry.s: the real calls, 8 bytes each; the entry before them keeps the game's x29 and x30 at
+                              // sp + 144 and 152, and its frame is all that is on the stack below the game's while one is made)
+typedef struct {
+    char magic[8];  // "NX2REC1\0"
+    u32 head, rec, recs, every_us;
+    u64 freq, start_tick;
+    u32 nmodules, ticks_ok;
+    struct {
+        char name[32];
+        u64 code, code_end, data, data_end;
+    } modules[MODULES];
+    char watched[WATCHED][48];  // nvnwatch.c's watched calls, by the number a Mark has in "what" (written again at each write)
+} Head;
+_Static_assert(sizeof(Head) <= HEAD, "the head fits its page");
+
+static Thread thread;
+static FsFile file;
+static u64 start, freq;
+static u8 batch[BATCH * REC];
+static u32 batch_n, at;  // records waiting; the next record's place in the file
+static u64 last_ran[1 + NX2_THREADS];
+static u8 was_busy[1 + NX2_THREADS];  // (its last look found it outside a wait)
+// (the system calls a thread waits in: one found in any other is looked at again at the next look whatever the kernel says, since a
+// thread that runs on and on without being switched out shows no more ticks until it is)
+static int waits(u16 svc) { return svc == 0x0B || svc == 0x18 || svc == 0x1A || svc == 0x1C || svc == 0x21 || svc == 0x34; }
+static int ticks_ok, any_ran;
+static u32 written, writes_failed;
+
+static void put(const void *r) {
+    if (batch_n < BATCH) memcpy(batch + (size_t)batch_n++ * REC, r, REC);
+}
+
+static Head head;
+static void write_head(void) {
+    for (u32 k = 0; k < WATCHED; k++) {
+        const char *name = nx2_nvn_watched_name(k);
+        if (name && !head.watched[k][0]) snprintf(head.watched[k], sizeof head.watched[k], "%s", name);
+    }
+    fsFileWrite(&file, 0, &head, sizeof head, FsWriteOption_None);
+}
+
+static void write_out(void) {
+    write_head();
+    for (u32 k = 0; k < batch_n;) {
+        u32 n = batch_n - k;
+        if (n > RECS - at) n = RECS - at;
+        const Result rc = fsFileWrite(&file, HEAD + (s64)at * REC, batch + (size_t)k * REC, (u64)n * REC, FsWriteOption_Flush);
+        if (R_FAILED(rc) && writes_failed++ < 3) nx2_log("[recorder] a write to recorder.dat was refused: %x\n", (u64)rc);
+        k += n, at = (at + n) % RECS, written += n;
+    }
+    batch_n = 0;
+}
+
+static void run(void *arg) {
+    (void)arg;
+    // (the whole file written once with zeros: a record of zeros is none, and the card's free space holds whatever it held)
+    memset(batch, 0, sizeof batch);
+    for (u64 off = 0; off < FILE_BYTES; off += sizeof batch)
+        fsFileWrite(&file, off, batch, FILE_BYTES - off < sizeof batch ? FILE_BYTES - off : sizeof batch, FsWriteOption_None);
+    memcpy(head.magic, "NX2REC1", 8);
+    head.head = HEAD, head.rec = REC, head.recs = RECS, head.every_us = EVERY_US, head.freq = freq, head.start_tick = start, head.ticks_ok = ticks_ok;
+    for (unsigned k = 0; k < nx2_module_count && head.nmodules < MODULES - 1; k++) {
+        const Nx2Module *m = &nx2_modules[k];
+        if (!m->text) continue;
+        __typeof__(head.modules[0]) *o = &head.modules[head.nmodules++];
+        snprintf(o->name, sizeof o->name, "%s", m->name ? m->name : "?");
+        o->code = (u64)m->text, o->code_end = (u64)m->text + m->data_off;
+        o->data = (u64)m->data, o->data_end = (u64)m->data + (m->end - m->data_off);
+    }
+    {  // (the port's own code, which a game's thread is in when it calls the system or the port answers for it)
+        MemoryInfo mi;
+        u32 pi;
+        if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, (u64)&run))) {
+            __typeof__(head.modules[0]) *o = &head.modules[head.nmodules++];
+            snprintf(o->name, sizeof o->name, "nx2-flow");
+            o->code = mi.addr, o->code_end = mi.addr + mi.size;
+        }
+    }
+    write_head();
+    nx2_log("[recorder] recorder.dat: room for %u records of %u bytes, written over in turn (some %u s of a game that keeps ten threads busy)\n",
+            (u64)RECS, (u64)REC, (u64)(RECS / 1000));
+
+    u32 ring_out = __atomic_load_n(&nx2_nvn_ring_in, __ATOMIC_RELAXED);
+    for (u32 look = 0;; look++) {
+        const u32 ms = (u32)((armGetSystemTick() - start) * 1000 / freq);
+        // (the driver's calls begun and ended since the last look: the newest of them, and how many more there were, in a record of
+        // "what" 0xFFFE whose "call" is that count)
+        const u32 in = __atomic_load_n(&nx2_nvn_ring_in, __ATOMIC_RELAXED);
+        if (in - ring_out > MARKS_PER_LOOK) {
+            const Mark r = {.ms = ms, .kind = 2, .what = 0xFFFE, .call = in - ring_out - MARKS_PER_LOOK};
+            put(&r);
+            ring_out = in - MARKS_PER_LOOK;
+        }
+        for (; ring_out != in && batch_n < BATCH - (1 + NX2_THREADS); ring_out++) {
+            const struct nx2_nvn_mark *m = &nx2_nvn_ring[ring_out % NX2_NVN_RING];
+            const Mark r = {.ms = ms, .kind = 2, .what = m->what, .call = m->call, .phase = m->phase, .thread = m->thread, .a = m->a,
+                            .b = m->b, .r = m->r};
+            put(&r);
+        }
+        // (each of the game's threads that ran since the last look: where it is now)
+        for (int k = -1; k < NX2_THREADS; k++) {
+            const u32 t = k < 0 ? nx2_main_handle : nx2_threads[k];
+            if (!t) continue;
+            u64 ran = 0;
+            if (ticks_ok) {
+                u64 ticks = 0;
+                if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, t, (u64)-1))) continue;  // (ended, or closed)
+                ran = ticks - last_ran[k + 1];
+                if (ran) last_ran[k + 1] = ticks, any_ran = 1;
+                // (looked at: one that ran, one that was outside a wait at the last look, and every one every 20th look)
+                if (!ran && !was_busy[k + 1] && look % 20) continue;
+            } else if (look % 5) {
+                continue;  // (no counts from the kernel: every thread, every fifth look)
+            }
+            if (R_FAILED(svcSetThreadActivity(t, ThreadActivity_Paused))) continue;
+            ThreadContext c;
+            const Result got = svcGetThreadContext3(&c, t);
+            Sample r = {.ms = ms, .kind = 1, .slot = (u16)(k + 1), .svc = 0xFFFF};
+            if (R_SUCCEEDED(got)) {
+                r.pc = c.pc.x, r.lr = c.lr, r.sp = c.sp;
+                // (the stack is read only inside the mapping the stack pointer is in, above it, and while the thread is stopped)
+                MemoryInfo mi;
+                u32 pi;
+                if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, c.sp)) && (mi.perm & Perm_R)) {
+                    const u64 lo = c.sp, hi = mi.addr + mi.size;
+                    u64 fp = c.fp;
+                    const u64 stubs = (u64)nx2_svc_stubs;
+                    if (c.pc.x >= stubs && c.pc.x < stubs + 0xC0 * 8 && c.sp + 160 <= hi) {
+                        r.svc = (u16)((c.pc.x - stubs) / 8);
+                        fp = *(const u64 *)(c.sp + 144), r.lr = *(const u64 *)(c.sp + 152);
+                    }
+                    for (int f = 0; f < 3 && fp >= lo && fp + 16 <= hi && !(fp & 7); f++) {
+                        const u64 *frame = (const u64 *)fp;
+                        r.from[f] = frame[1];
+                        if (frame[0] <= fp) break;
+                        fp = frame[0];
+                    }
+                }
+            }
+            svcSetThreadActivity(t, ThreadActivity_Runnable);
+            if (R_FAILED(got)) continue;
+            was_busy[k + 1] = !waits(r.svc);
+            const u64 us = freq ? ran * 1000000 / freq : 0;
+            r.ran_us = us > 0xFFFFFFFFu ? 0xFFFFFFFFu : (u32)us;
+            put(&r);
+        }
+        // (a kernel that says 0 of every thread but the one that asks, as the PC's emulator does: every thread, every fifth look)
+        if (ticks_ok && look == 100 && !any_ran) {
+            ticks_ok = head.ticks_ok = 0;
+            nx2_log("[recorder] the kernel says no thread of the game's has run in a second: every thread is looked at, every 50 ms\n");
+        }
+        if (look % WRITE_EVERY == WRITE_EVERY - 1 || batch_n >= BATCH - 2 * (1 + NX2_THREADS)) write_out();
+        svcSleepThread((u64)EVERY_US * 1000);
+    }
+}
+
+// Started as the game is (loader.c), when <folder>/recorder is there.
+void nx2_recorder_start(void) {
+    FILE *on = fopen(NX2_F("recorder"), "rb");
+    if (!on) return;
+    fclose(on);
+    FsFileSystem *fs = fsdevGetDeviceFileSystem("sdmc");
+    const char *path = NX2_F("recorder.dat");
+    if (!strncmp(path, "sdmc:", 5)) path += 5;
+    char p[FS_MAX_PATH];
+    snprintf(p, sizeof p, "%s", path);
+    Result rc = fs ? 0 : 1;
+    if (fs) {
+        fsFsDeleteFile(fs, p);
+        rc = fsFsCreateFile(fs, p, FILE_BYTES, 0);
+        if (R_SUCCEEDED(rc)) rc = fsFsOpenFile(fs, p, FsOpenMode_Write, &file);
+    }
+    if (R_FAILED(rc)) {
+        nx2_log("[recorder] <folder>/recorder is there, and recorder.dat couldn't be made (%x): nothing is recorded\n", (u64)rc);
+        return;
+    }
+    freq = armGetSystemTickFreq(), start = armGetSystemTick();
+    u64 ticks = 0;
+    ticks_ok = R_SUCCEEDED(svcGetInfo(&ticks, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, (u64)-1));
+    int core = 3;
+    if (R_FAILED(threadCreate(&thread, run, NULL, NULL, 0x8000, 0x1C, 3))) {
+        core = -2;
+        if (R_FAILED(threadCreate(&thread, run, NULL, NULL, 0x8000, 0x2C, -2))) {
+            nx2_log("[recorder] its thread couldn't be made: nothing is recorded\n");
+            fsFileClose(&file);
+            return;
+        }
+    }
+    if (R_FAILED(threadStart(&thread))) {
+        nx2_log("[recorder] its thread couldn't be started: nothing is recorded\n");
+        return;
+    }
+    nx2_log("[recorder] <folder>/recorder is there: every %u ms, where each of the game's threads that ran is (%s), and the graphics "
+            "calls, go to recorder.dat; its thread is on %s\n", (u64)(EVERY_US / 1000),
+            ticks_ok ? "the kernel says which ran" : "the kernel doesn't say which ran: every thread, every 50 ms",
+            core == 3 ? "core 3 at priority 28" : "the default core at priority 44");
+}
+#else
+void nx2_recorder_start(void) {}
+#endif

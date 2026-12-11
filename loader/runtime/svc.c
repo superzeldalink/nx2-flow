@@ -134,7 +134,7 @@ static struct {
     char name[28];
 } sessions[SESSIONS];
 static u32 session_next, session_lock;
-u32 nx2_threads[96];  // the game's threads' handles, in the order they were made (0: not made, or more than these)
+u32 nx2_threads[NX2_THREADS];  // the game's threads' handles, in the order they were made (0: not made, or more than these)
 static int verbose;        // every call logged (from nnMain on), while the budget lasts
 static int budget = 1500;
 void nx2_svc_verbose(int on) { verbose = on; }

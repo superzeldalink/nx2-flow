@@ -280,6 +280,11 @@ u64 nx2_lazy_mapped(void);                     // bytes of the heap mapped
 void nx2_lazy_status(const char *when);        // a line of the log of how it goes
 // (and nx2_lazy_meminfo(MemoryInfo *, u64), QueryMemory's answer made to agree: declared where MemoryInfo is known, svc.c)
 
+// svc.c: the game's threads' handles, in the order they were made (0: not made, or more than these). 96 were too few: Bananza
+// ends on the console right after making its 98th (log, 2026-12-11), and the recorder (recorder.c) is to see those.
+enum { NX2_THREADS = 256 };
+extern u32 nx2_threads[NX2_THREADS];
+
 // nvnwatch.c, netwatch.c: the watched calls of a game's own graphics driver, each one's beginning and end
 enum { NX2_NVN_RING = 65536 };
 struct nx2_nvn_mark {

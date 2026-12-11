@@ -14,7 +14,6 @@
 
 #include "nx2.h"
 void nx2_log(const char *fmt, ...);
-extern u32 nx2_threads[96];
 extern u32 nx2_main_handle;
 
 static Thread net_thread;

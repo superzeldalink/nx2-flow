@@ -780,10 +780,9 @@ static void watch(void *arg) {
             if (n % 30 == 29) nx2_lazy_status("now");
             nx2_peek_say(n);
             if (pause_at && n == pause_at) {
-                extern u32 nx2_threads[96];
                 u32 stopped = 0;
                 if (from == 0) stopped += R_SUCCEEDED(svcSetThreadActivity(watched, ThreadActivity_Paused));
-                for (int k = from > 1 ? from - 1 : 0; k < 96 && k < to; k++)
+                for (int k = from > 1 ? from - 1 : 0; k < NX2_THREADS && k < to; k++)
                     if (nx2_threads[k]) stopped += R_SUCCEEDED(svcSetThreadActivity(nx2_threads[k], ThreadActivity_Paused));
                 nx2_log("[watch] look %d: the game's threads %d to %d are stopped for good (%u of them; <folder>/pause)\n", (s64)n, (s64)from, (s64)to, (u64)stopped);
                 for (int k = 0; k < 60; k++) {
@@ -815,8 +814,7 @@ static void watch(void *arg) {
                 c.cpu_gprs[1].x, c.cpu_gprs[8].x, c.sp);
         // (and, from the fourth look on, where each of the game's other threads is and who called it there, by its frames: a game
         // that shows nothing and ends nothing is waiting somewhere; a game, a Switch 2, 2026-11-23)
-        extern u32 nx2_threads[96];
-        for (u32 k = 0; n >= 3 && nx2_debug && k < 96; k++) {
+        for (u32 k = 0; n >= 3 && nx2_debug && k < NX2_THREADS; k++) {
             const u32 h = nx2_threads[k];
             if (!h || R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) continue;
             ThreadContext t;
@@ -925,6 +923,8 @@ void nx2_start(u32 main_thread) {
         nx2_pac_test();
         extern void nx2_net_watch(void);  // (netwatch.c)
         nx2_net_watch();
+        extern void nx2_recorder_start(void);  // (recorder.c: <folder>/recorder)
+        nx2_recorder_start();
         FILE *test = fopen(NX2_F("faulttest"), "rb");  // (a fault made on purpose, to see whether one reaches the log at all)
         if (test) {
             fclose(test);

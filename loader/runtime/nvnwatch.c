@@ -226,6 +226,9 @@ static void *get_watched(void *device, const char *name) {
     return (void *)entries[k];
 }
 
+// (recorder.c: the names of the watched calls, by their number in its records)
+const char *nx2_nvn_watched_name(u32 k) { return k < watched_count ? watched[k].name : NULL; }
+
 static void *loader_watched(const char *name) {
     static Loader real;
     if (!real) real = (Loader)nx2_symbol("nvnBootstrapLoader");

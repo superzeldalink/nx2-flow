@@ -53,7 +53,6 @@ void nx2_host_capture(void) {
 // searched for one of the handles the kernel gave the game's threads (svc.c keeps them) or the main thread's, once per thread.
 u32 nx2_main_handle;
 u32 nx2_thread_handle(void) {
-    extern u32 nx2_threads[96];
     static void *(*current)(void);
     static struct {
         const void *record;
@@ -72,7 +71,7 @@ u32 nx2_thread_handle(void) {
         const u32 v = record[i];
         if (!v) continue;
         if (v == nx2_main_handle) handle = v;
-        for (u32 k = 0; k < 96 && !handle; k++)
+        for (u32 k = 0; k < NX2_THREADS && !handle; k++)
             if (nx2_threads[k] == v) handle = v;
     }
     const u32 at = __atomic_fetch_add(&known_count, 1, __ATOMIC_ACQ_REL);
