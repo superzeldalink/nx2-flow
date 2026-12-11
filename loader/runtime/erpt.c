@@ -12,8 +12,10 @@
 
 // The console's own record of a program it closed for an error between two moments, in words: what tells a run that ended in a
 // fault from one the user closed, when neither left a word (log.c). Of the newest reports, the newest one of a program's fault
-// (their codes begin 2168-) written from `from` to `to_time` (the console's clock, seconds; 0: no bound); only its time, which
-// the list has, and its code, the first thing in a report, are read: nothing else of a report is copied anywhere.
+// (their codes begin 2168-) written from `from` to `to_time` (the console's clock, seconds; 0: no bound); its time, which the
+// list has, and its code, the first thing in a report. And <folder>/report.txt: that report's fields by name, and the values of
+// those that say where the program was (erpt_fields.c: never one with anything of the console's owner or network in its name);
+// the report itself is copied nowhere.
 // 1: there is one, and `to` says which; 0: none; -1: the reports can't be asked.
 #ifdef __SWITCH2__
 int nx2_erpt_last(char *to, size_t size, s64 from, s64 to_time) {
@@ -41,7 +43,7 @@ int nx2_erpt_last(char *to, size_t size, s64 from, s64 to_time) {
                 u8 id[20];
             } in;
             memcpy(in.id, list + 8 + k * 0x70 + 4, 20);
-            static u8 head[0x400];
+            static u8 head[0x10000];
             u32 got = 0;
             if (R_SUCCEEDED(serviceDispatchIn(&rep, 0, in)) &&
                 R_SUCCEEDED(serviceDispatchOut(&rep, 1, got, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out}, .buffers = {{head, sizeof head}}))) {
@@ -57,6 +59,15 @@ int nx2_erpt_last(char *to, size_t size, s64 from, s64 to_time) {
                                      : "a fault";
                     snprintf(to, size, "error %s: %s", code, what);
                     found = 1;
+                    int nx2_report_fields(const unsigned char *b, unsigned n, FILE *f);
+                    FILE *out = fopen(NX2_F("report.txt"), "w");
+                    if (out) {
+                        fprintf(out, "The console's own report of the fault that ended the run before (error %s, %u bytes, written at %lld by the "
+                                     "console's clock): the values of its fields that say where the program was, then all its fields by name\n",
+                                code, got, (long long)when);
+                        nx2_report_fields(head, got, out);
+                        fclose(out);
+                    }
                     break;
                 }
             }
