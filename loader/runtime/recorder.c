@@ -107,6 +107,25 @@ typedef struct {
     u8 points[32];
 } Regs;
 _Static_assert(sizeof(Regs) == REGS_REC, "a register record is 640 bytes");
+// What a list walked at main+3cfb28 holds (the recorder's text "... walk <from> <to>": when the followed thread is there, its x20,
+// the list's owner, is read while the thread stands still): Bananza's thread 58 was found there 1 ms before each end of the game
+// (2026-12-11), walking a list under a lock and following five pointers from each node's object. Each node: itself, its next, its
+// object ([node+0x10]), the object's flags (+0x40) and count (+0x30) as one word, its +0x10 and +0x38, then +0x10 -> +0x70 -> +0x40
+// and that one's count (+0x10) and array (+0x18), and the array's first entry's +0x10 and +0x18. NOT_READ: no memory there.
+#define NOT_READ 0xBAD0BAD0BAD0BAD0ull
+enum { WALK_NODES = 6, WALK_MOST = 64, WALK_DUMPS = 4 };
+typedef struct {
+    u32 ms;
+    u16 kind, slot;  // kind 4
+    u32 look;        // 0 (the walk's records come right before the register look they go with, in the file's order)
+    u16 part, nodes; // its place among the walk's records; nodes in it
+    u64 base, first; // x20; [x20+0x10]
+    u32 ended, total;  // (in the walk's last record) 1 back at the list's head, 2 a node not readable, 3 WALK_MOST nodes; how many
+    u64 n[WALK_NODES][12];
+    u64 pad[3];
+} Walk;
+_Static_assert(sizeof(Walk) == 640, "a walk record is 640 bytes");
+
 typedef struct {
     char magic[8];  // "NX2REG1\0"
     u32 head, rec, recs, hot_us;
@@ -115,9 +134,11 @@ typedef struct {
     u64 hot_from, hot_to;  // where, in the process
     u64 off_from, off_to;  // and in the module
     u32 seq, periods;      // at the last head written
+    u64 walk_from, walk_to;  // the walk's stretch in the module (0: none)
 } RegsHead;
 static FsFile regs_file;
 static int hot_on;
+static u64 walk_from, walk_to;  // (in the process; 0: no walk asked)
 static RegsHead regs_head;
 static u32 regs_seq;
 static int hot(u64 a) { return a >= regs_head.hot_from && a < regs_head.hot_to; }
@@ -162,8 +183,79 @@ static u8 points_at(u64 a) {
 
 static int look_at(int k, u32 look, u32 ms, Sample *out);
 
+// (a read of the game's memory only where the map says there is readable, cached memory: the region asked for is kept)
+static u64 read_lo, read_hi;
+static u64 read64(u64 a) {
+    a &= (1ull << 39) - 1;
+    if (a & 7) return NOT_READ;
+    if (a < read_lo || a + 8 > read_hi) {
+        MemoryInfo mi;
+        u32 pi;
+        read_lo = read_hi = 0;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, a)) || (mi.type & 0xFF) == MemType_Unmapped || !(mi.perm & Perm_R) || (mi.attr & MemAttr_IsUncached))
+            return NOT_READ;
+        read_lo = mi.addr, read_hi = mi.addr + mi.size;
+        if (a + 8 > read_hi) return NOT_READ;
+    }
+    return *(volatile const u64 *)a;
+}
+static u64 read32(u64 a) {
+    const u64 w = read64(a & ~7ull);
+    return w == NOT_READ ? NOT_READ : (a & 4 ? w >> 32 : w & 0xFFFFFFFFu);
+}
+static u64 deref(u64 a, u64 off) { return a == NOT_READ ? NOT_READ : read64(a + off); }
+
+// (read while the thread stands still, into walks[]; written after it goes on: a write to the card takes some ms)
+enum { WALK_RECS = (WALK_MOST + WALK_NODES - 1) / WALK_NODES + 1 };
+static Walk walks_read[WALK_RECS];
+static u32 walks_n;
+static void walk_read(u16 slot, u64 base) {
+    walks_n = 0;
+    Walk w;
+    memset(&w, 0, sizeof w);
+    w.kind = 4, w.slot = slot, w.base = base, w.first = read64(base + 0x10);
+    const u64 head = base + 8;
+    u64 node = w.first;
+    u32 total = 0, ended = 0;
+    while (!ended) {
+        if (node == head) {
+            ended = 1;
+        } else if (node == NOT_READ || read64(node) == NOT_READ) {
+            ended = 2;
+        } else if (total >= WALK_MOST) {
+            ended = 3;
+        } else {
+            u64 *v = w.n[w.nodes++];
+            const u64 obj = read64(node + 0x10);
+            const u64 p10 = deref(obj, 0x10), c1 = deref(p10, 0x70), c2 = deref(c1, 0x40), arr = deref(c2, 0x18);
+            const u64 flags = obj == NOT_READ ? NOT_READ : read32(obj + 0x40), count = obj == NOT_READ ? NOT_READ : read32(obj + 0x30);
+            v[0] = node, v[1] = read64(node + 8), v[2] = obj;
+            v[3] = flags == NOT_READ || count == NOT_READ ? NOT_READ : (flags | count << 32);
+            v[4] = p10, v[5] = deref(obj, 0x38), v[6] = c1, v[7] = c2;
+            v[8] = c2 == NOT_READ ? NOT_READ : read32(c2 + 0x10), v[9] = arr;
+            v[10] = arr == NOT_READ ? NOT_READ : read32(arr + 0x10), v[11] = deref(arr, 0x18);
+            total++;
+            node = v[1];
+        }
+        if (w.nodes == WALK_NODES || ended) {
+            if (ended) w.ended = ended, w.total = total;
+            w.ms = (u32)((armGetSystemTick() - start) * 1000 / freq);
+            if (walks_n < WALK_RECS) walks_read[walks_n++] = w;
+            w.part++, w.nodes = 0;
+            memset(w.n, 0, sizeof w.n);
+        }
+    }
+}
+static void walk_write(void) {
+    for (u32 k = 0; k < walks_n; k++) {
+        const u32 place = ++regs_seq % REGS_RECS;
+        fsFileWrite(&regs_file, REGS_HEAD + (s64)place * REGS_REC, &walks_read[k], sizeof walks_read[k], FsWriteOption_None);
+    }
+    walks_n = 0;
+}
+
 static void hot_follow(u32 t, u16 slot) {
-    u32 outside = 0, n = 0, failed = 0, missed = 0;  // (failed: in a row; missed: in all)
+    u32 outside = 0, n = 0, failed = 0, missed = 0, walks = 0;  // (failed: in a row; missed: in all)
     while (outside < HOT_OUT && n < HOT_MOST && failed < HOT_OUT) {
         // (every tenth look, the game's other threads that ran, as the recorder's own looks do: which one was where at the end)
         if (n % 10 == 9) {
@@ -191,7 +283,11 @@ static void hot_follow(u32 t, u16 slot) {
             } else
                 lr = c.lr;
         }
+        // (in the list's walk, once out of the stretch: the list read while the thread stands still, a few times a stretch)
+        const int walking = R_SUCCEEDED(got) && walk_from && c.pc.x >= walk_from && c.pc.x < walk_to && walks < WALK_DUMPS;
+        if (walking) walks++, walk_read(slot, c.cpu_gprs[20].x);
         svcSetThreadActivity(t, ThreadActivity_Runnable);
+        if (walking) walk_write();  // (then the look's registers, flushed: both on the card)
         if (R_FAILED(got)) {
             failed++, missed++;
             svcSleepThread((u64)HOT_US * 1000);
@@ -304,6 +400,8 @@ static void run(void *arg) {
             if (!strcmp(head.modules[k].name, regs_head.module)) {
                 regs_head.hot_from = head.modules[k].code + regs_head.off_from, regs_head.hot_to = head.modules[k].code + regs_head.off_to;
                 hot_on = regs_head.off_to > regs_head.off_from;
+                if (walk_to) walk_from += head.modules[k].code, walk_to += head.modules[k].code, regs_head.walk_from = walk_from - head.modules[k].code,
+                             regs_head.walk_to = walk_to - head.modules[k].code;
             }
         memcpy(regs_head.magic, "NX2REG1", 8);
         regs_head.head = REGS_HEAD, regs_head.rec = REGS_REC, regs_head.recs = REGS_RECS, regs_head.hot_us = HOT_US;
@@ -359,12 +457,14 @@ void nx2_recorder_start(void) {
     {
         char text[96] = {0};
         char mod[32] = {0};
-        unsigned long long from = 0, to = 0;
+        unsigned long long from = 0, to = 0, wfrom = 0, wto = 0;
         fread(text, 1, sizeof text - 1, on);
-        if (sscanf(text, "hot %31s %llx %llx", mod, &from, &to) == 3 && to > from) {
+        const int got = sscanf(text, "hot %31s %llx %llx walk %llx %llx", mod, &from, &to, &wfrom, &wto);
+        if (got >= 3 && to > from) {
             snprintf(regs_head.module, sizeof regs_head.module, "%s", mod);
             regs_head.off_from = from, regs_head.off_to = to;
             hot_on = 1;
+            if (got == 5 && wto > wfrom) walk_from = wfrom, walk_to = wto;  // (offsets for now: made addresses with the module's place)
         }
     }
     fclose(on);

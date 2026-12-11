@@ -110,6 +110,75 @@ static const char *name_of(u32 n) {
 }
 
 // where in the game the call is: the thunk that brought it ends in a branch back to the instruction after it (tools/relink.py)
+// Who in the game's own code made a system call: the first return address in main up the game's chain of frames (x29 kept by the
+// entry at regs[18]), read only inside the stack the entry's frame is in; 0 if none. For the mappings beside the heap: OoT's
+// memory there runs out whatever room it has (2026-12-11: 1969 MB, then 2169 MB), and which of its parts takes it is not known.
+// (the first three of them: OoT's mappings all go through one allocator of its own, main+7ed640 < main+7efdc4, 2026-12-11)
+static void game_site(const u64 *regs, u64 site[3]) {
+    site[0] = site[1] = site[2] = 0;
+    MemoryInfo mi;
+    u32 pi;
+    const u64 lo = (u64)regs + 176;
+    if (R_FAILED(svcQueryMemory(&mi, &pi, lo)) || !(mi.perm & Perm_R)) return;
+    const u64 hi = mi.addr + mi.size;
+    u64 fp = regs[18];
+    for (int k = 0, n = 0; k < 12 && n < 3; k++) {
+        if (fp < lo || fp + 16 > hi || (fp & 7)) return;
+        const u64 *f = (const u64 *)fp;
+        const u64 ret = f[1] & ((1ull << 39) - 1);
+        const char *module = "?";
+        u64 off = ret;
+        nx2_where(ret, &module, &off);
+        if (module && module[0] == 'm' && module[1] == 'a' && module[2] == 'i' && module[3] == 'n' && !module[4]) site[n++] = ret;  // (no C library on a game's thread)
+        if (f[0] <= fp) return;
+        fp = f[0];
+    }
+}
+enum { MAP_SITES = 24 };
+static struct {
+    u64 site[3], mapped, unmapped;
+    u32 maps, unmaps, refused;
+} map_sites[MAP_SITES];
+static u8 map_sites_lock;
+static void map_site_count(const u64 site[3], int unmap, int refused, u64 size) {
+    while (__atomic_test_and_set(&map_sites_lock, __ATOMIC_ACQUIRE)) svcSleepThread(0);
+    int k = 0;
+    // (the last place: all others; an empty one is taken by the first that isn't there)
+    while (k < MAP_SITES - 1 && map_sites[k].maps + map_sites[k].unmaps + map_sites[k].refused &&
+           (map_sites[k].site[0] != site[0] || map_sites[k].site[1] != site[1] || map_sites[k].site[2] != site[2]))
+        k++;
+    if (!(map_sites[k].maps + map_sites[k].unmaps + map_sites[k].refused))
+        map_sites[k].site[0] = site[0], map_sites[k].site[1] = site[1], map_sites[k].site[2] = site[2];
+    if (refused)
+        map_sites[k].refused++;
+    else if (unmap)
+        map_sites[k].unmapped += size, map_sites[k].unmaps++;
+    else
+        map_sites[k].mapped += size, map_sites[k].maps++;
+    __atomic_clear(&map_sites_lock, __ATOMIC_RELEASE);
+}
+static void map_sites_say(void) {
+    // (by what each mapped, the most first; an unmapping is counted at its size asked, which may be more than was mapped there)
+    u8 said[MAP_SITES] = {0};
+    for (int n = 0; n < 8; n++) {
+        int best = -1;
+        for (int k = 0; k < MAP_SITES; k++)
+            if (map_sites[k].maps + map_sites[k].unmaps + map_sites[k].refused && !said[k] && (best < 0 || map_sites[k].mapped > map_sites[best].mapped))
+                best = k;
+        if (best < 0) break;
+        said[best] = 1;
+        u64 off[3];
+        for (int f = 0; f < 3; f++) {
+            const char *module = "?";
+            off[f] = map_sites[best].site[f];
+            if (off[f]) nx2_where(off[f], &module, &off[f]);
+        }
+        nx2_log("[svc]   mapped beside the heap from main+%x < main+%x < main+%x: %u MB in %u calls; unmapped %u MB asked in %u; %u refused\n",
+                off[0], off[1], off[2], map_sites[best].mapped >> 20, (u64)map_sites[best].maps, map_sites[best].unmapped >> 20,
+                (u64)map_sites[best].unmaps, (u64)map_sites[best].refused);
+    }
+}
+
 static void site_of(const u64 *regs, const char **module, u64 *offset) {
     *module = "?", *offset = 0;
     const u32 *back = (const u32 *)(regs[19] + 4);  // x30 as nx2_svc_entry was called: in the thunk, before its ldp and its b
@@ -1338,6 +1407,11 @@ int nx2_svc(u64 *r, u32 n) {
             } while (!__atomic_compare_exchange_n(&game_phys, &cur, now, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
         }
         const u32 k = __atomic_add_fetch(&said, 1, __ATOMIC_RELAXED);
+        {
+            u64 site[3];
+            game_site(r, site);
+            map_site_count(site, n == 0x2D, rc != 0, r[1]);
+        }
         // (A refusal is said the first sixteen times and then at each power of two, not every time: a line's caller waits until
         // the card has the line, log.c, and a game that has taken all the memory there is and asks for more at every picture, sixty
         // times a second, was held up by its own refusals' lines: it stopped for a moment every few seconds; 2026-11-26.)
@@ -1356,6 +1430,7 @@ int nx2_svc(u64 *r, u32 n) {
             const u32 ra = svcGetInfo(&remote_a, 31, CUR_PROCESS_HANDLE, 0), rb = svcGetInfo(&remote_b, 32, CUR_PROCESS_HANDLE, 0);
             nx2_log("[svc]   remote memory: figure 31 is %u KB (%x), figure 32 is %u KB (%x)\n", remote_a >> 10, (u64)ra, remote_b >> 10, (u64)rb);
 #endif
+            if (rc) map_sites_say();
         }
 #ifdef NX2_LOADER
         if (n == 0x2C && !rc) nx2_mem_big_mapped(r[0], r[1], r[19], r[18]);
