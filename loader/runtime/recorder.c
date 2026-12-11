@@ -101,7 +101,10 @@ typedef struct {
     u32 fpcr, fpsr;
     u64 x[31];       // x0 to x28, x29 (fp), x30 (lr)
     u64 v[19][2];    // v0 to v7, v16 to v26 (the ones the code at Bananza's main+e8f60 uses), low half first
-    u64 pad[4];
+    // what x0 to x30 and pc point at, as the thread goes on right after the look: 0 not an address (under 64 KB, or above 39 bits
+    // once a return address's signature is taken off); 0xFE nothing mapped there; 0xFF not asked; else access (1 read, 2 write,
+    // 4 run) + 8 * the mapping's kind (the low 5 bits of MemoryType)
+    u8 points[32];
 } Regs;
 _Static_assert(sizeof(Regs) == REGS_REC, "a register record is 640 bytes");
 typedef struct {
@@ -147,10 +150,33 @@ static void game_lr_fp(const ThreadContext *c, u64 hi, u64 *lr, u64 *fp) {
     if (c->pc.x >= stubs && c->pc.x < stubs + 0xC0 * 8 && c->sp + 160 <= hi) *fp = *(const u64 *)(c->sp + 144), *lr = *(const u64 *)(c->sp + 152);
 }
 
+static u8 points_at(u64 a) {
+    a &= (1ull << 39) - 1;
+    if (a < 0x10000) return 0;
+    MemoryInfo mi;
+    u32 pi;
+    if (R_FAILED(svcQueryMemory(&mi, &pi, a))) return 0xFF;
+    if ((mi.type & 0xFF) == MemType_Unmapped) return 0xFE;
+    return (u8)((mi.perm & 7) | ((mi.type & 0x1F) << 3));
+}
+
+static int look_at(int k, u32 look, u32 ms, Sample *out);
+
 static void hot_follow(u32 t, u16 slot) {
-    u32 outside = 0, n = 0;
-    while (outside < HOT_OUT && n < HOT_MOST) {
-        if (R_FAILED(svcSetThreadActivity(t, ThreadActivity_Paused))) break;
+    u32 outside = 0, n = 0, failed = 0, missed = 0;  // (failed: in a row; missed: in all)
+    while (outside < HOT_OUT && n < HOT_MOST && failed < HOT_OUT) {
+        // (every tenth look, the game's other threads that ran, as the recorder's own looks do: which one was where at the end)
+        if (n % 10 == 9) {
+            Sample other;
+            for (int k = -1; k < NX2_THREADS; k++)
+                if (k + 1 != slot) look_at(k, n / 10, (u32)((armGetSystemTick() - start) * 1000 / freq), &other);
+            write_out();
+        }
+        if (R_FAILED(svcSetThreadActivity(t, ThreadActivity_Paused))) {
+            failed++, missed++;
+            svcSleepThread((u64)HOT_US * 1000);
+            continue;
+        }
         ThreadContext c;
         const Result got = svcGetThreadContext3(&c, t);
         u64 lr = 0, from0 = 0;
@@ -166,7 +192,12 @@ static void hot_follow(u32 t, u16 slot) {
                 lr = c.lr;
         }
         svcSetThreadActivity(t, ThreadActivity_Runnable);
-        if (R_FAILED(got)) break;
+        if (R_FAILED(got)) {
+            failed++, missed++;
+            svcSleepThread((u64)HOT_US * 1000);
+            continue;
+        }
+        failed = 0;
         outside = hot(c.pc.x) || hot(lr) || hot(from0) ? 0 : outside + 1;
         const u64 now = armGetSystemTick();
         Regs r = {.ms = (u32)((now - start) * 1000 / freq), .kind = 3, .slot = slot, .seq = ++regs_seq, .psr = c.psr, .tick = now,
@@ -175,15 +206,68 @@ static void hot_follow(u32 t, u16 slot) {
         for (int k = 0; k < 29; k++) r.x[k] = c.cpu_gprs[k].x;
         r.x[29] = c.fp, r.x[30] = c.lr;
         for (int k = 0; k < 19; k++) memcpy(r.v[k], &c.fpu_gprs[k < 8 ? k : k + 8], 16);
+        for (int k = 0; k < 31; k++) r.points[k] = points_at(r.x[k]);
+        r.points[31] = points_at(r.pc);
         const u32 place = regs_seq % REGS_RECS;
-        fsFileWrite(&regs_file, REGS_HEAD + (s64)place * REGS_REC, &r, sizeof r, n % 3 == 2 ? FsWriteOption_Flush : FsWriteOption_None);
+        // (on the card at every third look in the stretch; at every look once out of it: Bananza ended 1 ms after it left, 2026-12-11)
+        fsFileWrite(&regs_file, REGS_HEAD + (s64)place * REGS_REC, &r, sizeof r, outside || n % 3 == 2 ? FsWriteOption_Flush : FsWriteOption_None);
         n++;
         svcSleepThread((u64)HOT_US * 1000);
     }
     regs_head.seq = regs_seq, regs_head.periods++;
     fsFileWrite(&regs_file, 0, &regs_head, sizeof regs_head, FsWriteOption_Flush);
-    nx2_log("[recorder] a thread of the game's (its slot %u) in %s+%x..%x: %u looks of its registers, to regs.dat\n", (u64)slot, regs_head.module,
-            regs_head.off_from, regs_head.off_to, (u64)n);
+    nx2_log("[recorder] a thread of the game's (its slot %u) in %s+%x..%x: %u looks of its registers, to regs.dat (%u not had)\n", (u64)slot,
+            regs_head.module, regs_head.off_from, regs_head.off_to, (u64)n, (u64)missed);
+}
+
+// One look at the game's thread k (-1: the main thread): put in the batch, and in *out, if it was looked at (1).
+static int look_at(int k, u32 look, u32 ms, Sample *out) {
+    const u32 t = k < 0 ? nx2_main_handle : nx2_threads[k];
+    if (!t) return 0;
+    u64 ran = 0;
+    if (ticks_ok) {
+        u64 ticks = 0;
+        if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, t, (u64)-1))) return 0;  // (ended, or closed)
+        ran = ticks - last_ran[k + 1];
+        if (ran) last_ran[k + 1] = ticks, any_ran = 1;
+        // (looked at: one that ran, one that was outside a wait at the last look, and every one every 20th look)
+        if (!ran && !was_busy[k + 1] && look % 20) return 0;
+    } else if (look % 5) {
+        return 0;  // (no counts from the kernel: every thread, every fifth look)
+    }
+    if (R_FAILED(svcSetThreadActivity(t, ThreadActivity_Paused))) return 0;
+    ThreadContext c;
+    const Result got = svcGetThreadContext3(&c, t);
+    Sample r = {.ms = ms, .kind = 1, .slot = (u16)(k + 1), .svc = 0xFFFF};
+    if (R_SUCCEEDED(got)) {
+        r.pc = c.pc.x, r.lr = c.lr, r.sp = c.sp;
+        // (the stack is read only inside the mapping the stack pointer is in, above it, and while the thread is stopped)
+        MemoryInfo mi;
+        u32 pi;
+        if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, c.sp)) && (mi.perm & Perm_R)) {
+            const u64 lo = c.sp, hi = mi.addr + mi.size;
+            u64 fp = c.fp;
+            const u64 stubs = (u64)nx2_svc_stubs;
+            if (c.pc.x >= stubs && c.pc.x < stubs + 0xC0 * 8 && c.sp + 160 <= hi) {
+                r.svc = (u16)((c.pc.x - stubs) / 8);
+                fp = *(const u64 *)(c.sp + 144), r.lr = *(const u64 *)(c.sp + 152);
+            }
+            for (int f = 0; f < 3 && fp >= lo && fp + 16 <= hi && !(fp & 7); f++) {
+                const u64 *frame = (const u64 *)fp;
+                r.from[f] = frame[1];
+                if (frame[0] <= fp) break;
+                fp = frame[0];
+            }
+        }
+    }
+    svcSetThreadActivity(t, ThreadActivity_Runnable);
+    if (R_FAILED(got)) return 0;
+    was_busy[k + 1] = !waits(r.svc);
+    const u64 us = freq ? ran * 1000000 / freq : 0;
+    r.ran_us = us > 0xFFFFFFFFu ? 0xFFFFFFFFu : (u32)us;
+    put(&r);
+    *out = r;
+    return 1;
 }
 
 static void run(void *arg) {
@@ -251,53 +335,11 @@ static void run(void *arg) {
         }
         // (each of the game's threads that ran since the last look: where it is now)
         for (int k = -1; k < NX2_THREADS; k++) {
-            const u32 t = k < 0 ? nx2_main_handle : nx2_threads[k];
-            if (!t) continue;
-            u64 ran = 0;
-            if (ticks_ok) {
-                u64 ticks = 0;
-                if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, t, (u64)-1))) continue;  // (ended, or closed)
-                ran = ticks - last_ran[k + 1];
-                if (ran) last_ran[k + 1] = ticks, any_ran = 1;
-                // (looked at: one that ran, one that was outside a wait at the last look, and every one every 20th look)
-                if (!ran && !was_busy[k + 1] && look % 20) continue;
-            } else if (look % 5) {
-                continue;  // (no counts from the kernel: every thread, every fifth look)
-            }
-            if (R_FAILED(svcSetThreadActivity(t, ThreadActivity_Paused))) continue;
-            ThreadContext c;
-            const Result got = svcGetThreadContext3(&c, t);
-            Sample r = {.ms = ms, .kind = 1, .slot = (u16)(k + 1), .svc = 0xFFFF};
-            if (R_SUCCEEDED(got)) {
-                r.pc = c.pc.x, r.lr = c.lr, r.sp = c.sp;
-                // (the stack is read only inside the mapping the stack pointer is in, above it, and while the thread is stopped)
-                MemoryInfo mi;
-                u32 pi;
-                if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, c.sp)) && (mi.perm & Perm_R)) {
-                    const u64 lo = c.sp, hi = mi.addr + mi.size;
-                    u64 fp = c.fp;
-                    const u64 stubs = (u64)nx2_svc_stubs;
-                    if (c.pc.x >= stubs && c.pc.x < stubs + 0xC0 * 8 && c.sp + 160 <= hi) {
-                        r.svc = (u16)((c.pc.x - stubs) / 8);
-                        fp = *(const u64 *)(c.sp + 144), r.lr = *(const u64 *)(c.sp + 152);
-                    }
-                    for (int f = 0; f < 3 && fp >= lo && fp + 16 <= hi && !(fp & 7); f++) {
-                        const u64 *frame = (const u64 *)fp;
-                        r.from[f] = frame[1];
-                        if (frame[0] <= fp) break;
-                        fp = frame[0];
-                    }
-                }
-            }
-            svcSetThreadActivity(t, ThreadActivity_Runnable);
-            if (R_FAILED(got)) continue;
-            was_busy[k + 1] = !waits(r.svc);
-            const u64 us = freq ? ran * 1000000 / freq : 0;
-            r.ran_us = us > 0xFFFFFFFFu ? 0xFFFFFFFFu : (u32)us;
-            put(&r);
+            Sample r;
+            if (!look_at(k, look, ms, &r)) continue;
             if (hot_on && (hot(r.pc) || hot(r.lr) || hot(r.from[0]))) {
                 write_out();
-                hot_follow(t, (u16)(k + 1));
+                hot_follow(k < 0 ? nx2_main_handle : nx2_threads[k], (u16)(k + 1));
             }
         }
         // (a kernel that says 0 of every thread but the one that asks, as the PC's emulator does: every thread, every fifth look)
