@@ -26,8 +26,12 @@
 //
 // Should the program end while this is tried (a page that isn't there after all, a module that does not run where it was put),
 // nothing would be in the log, which is written later. So a file is on the card while it is tried, sdmc:/nx2-flow/spare-trying,
-// from before the first request to after the last module is in place. Found there at a start, the try before ended the program:
-// nospare is written, with why, and the pages are left alone from then on, until that file is deleted.
+// from before the first request to after the last module is in place. Found there at a start, the try before didn't finish:
+// the program ended in it, or was closed from the HOME menu (or the console turned off) while the game started, which this
+// can't tell apart. So the pages are tried once more, and only when two tries in a row didn't finish is nospare written, with
+// why, and the pages left alone from then on, until that file is deleted. (Before 2026-12-13 the first such try wrote nospare:
+// a run closed from the HOME menu while OoT started, 2026-12-12, left the pages unused for the rest of the day's runs. A nospare
+// with that older text counts as one try that didn't finish: it is removed, and the pages tried once more.)
 //
 // (A run before this one in the same process, the menu having started a game that was closed again: the pages made data then
 // are data still, and are known by a mark at their start. They are taken as they are; the modules go the heap's way.)
@@ -76,7 +80,9 @@ static int is_now(u64 at, u64 size, u32 kind, u32 access) {
 }
 
 static const char trying[] = "sdmc:/nx2-flow/spare-trying", never[] = "sdmc:/nx2-flow/nospare";
+static const char older_never[] = "nx2-flow's loader wrote this file: the last time it took";  // (how an older loader's nospare begins)
 static int trying_now;
+static int unfinished;  // tries in a row before this one that didn't finish
 // the try is over, and the program is still here
 void nx2_spare_tried(void) {
     if (trying_now) remove(trying), trying_now = 0;
@@ -87,23 +93,43 @@ int nx2_spare_has(const void *p) { return block_at && (u64)p >= block_at && (u64
 int nx2_spare_placed(u64 at) { return code_next && at >= code_low && at < code_next; }
 
 void nx2_spare_claim(void) {
+    char text[128];
     FILE *off = fopen(never, "rb");
     if (off) {
+        const size_t got = fread(text, 1, sizeof text - 1, off);
         fclose(off);
-        nx2_log("[spare] sdmc:/nx2-flow/nospare is there: the process's own spare code pages are left alone (the file says why, if the loader wrote it)\n");
-        return;
+        text[got] = 0;
+        if (strncmp(text, older_never, sizeof older_never - 1)) {
+            nx2_log("[spare] sdmc:/nx2-flow/nospare is there: the process's own spare code pages are left alone (the file says why, if the loader wrote it)\n");
+            return;
+        }
+        remove(never);
+        unfinished = 1;
+        nx2_log("[spare] sdmc:/nx2-flow/nospare was written by an older loader after one try that didn't finish (the program ended in it, or was closed from "
+                "the HOME menu while the game started): removed, and the pages are tried once more\n");
     }
     if ((off = fopen(trying, "rb"))) {
+        const size_t got = fread(text, 1, sizeof text - 1, off);
         fclose(off);
+        text[got] = 0;
         remove(trying);
-        if ((off = fopen(never, "wb"))) {
-            fputs("nx2-flow's loader wrote this file: the last time it took the process's own spare code pages for its memory and the game's modules,\n"
-                  "the program ended before the modules were in place. They are left alone while this file is here. Delete it to have them tried again.\n", off);
-            fclose(off);
+        const char *said = strstr(text, "unfinished before: ");
+        int before = 0;
+        if (said)
+            for (const char *d = said + 19; *d >= '0' && *d <= '9' && before < 100; d++) before = before * 10 + (*d - '0');
+        if (before + 1 >= 2) {
+            if ((off = fopen(never, "wb"))) {
+                fputs("nx2-flow's loader wrote this file: the last two times in a row it took the process's own spare code pages for its memory and the game's\n"
+                      "modules, the program ended before the modules were in place. They are left alone while this file is here. Delete it to have them tried again.\n", off);
+                fclose(off);
+            }
+            nx2_log("[spare] THE LAST TWO TRIES IN A ROW TO USE THE PROCESS'S OWN SPARE CODE PAGES DIDN'T FINISH (sdmc:/nx2-flow/spare-trying was still there): "
+                    "they are left alone from now on, and sdmc:/nx2-flow/nospare says so; delete that file to have them tried again\n");
+            return;
         }
-        nx2_log("[spare] THE LAST TRY TO USE THE PROCESS'S OWN SPARE CODE PAGES ENDED THE PROGRAM (sdmc:/nx2-flow/spare-trying was still there): they are left "
-                "alone from now on, and sdmc:/nx2-flow/nospare says so; delete that file to have them tried again\n");
-        return;
+        unfinished = before + 1;
+        nx2_log("[spare] the last try to use the process's own spare code pages didn't finish (sdmc:/nx2-flow/spare-trying was still there): the program ended "
+                "in it, or was closed from the HOME menu while the game started. Tried once more: should this one not finish either, they are left alone\n");
     }
     u64 found_at = 0, found_size = 0, old_at = 0, old_size = 0;
     for (u64 a = 0;;) {
@@ -152,7 +178,7 @@ void nx2_spare_claim(void) {
     if (reserve > (256ull << 20)) reserve = 256ull << 20;
     u64 used_before = 0, used_after = 0;
     svcGetInfo(&used_before, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
-    if ((off = fopen(trying, "wb"))) fputs("the loader is trying the process's own spare code pages\n", off), fclose(off), trying_now = 1;
+    if ((off = fopen(trying, "wb"))) fprintf(off, "the loader is trying the process's own spare code pages\nunfinished before: %d\n", unfinished), fclose(off), trying_now = 1;
     Result rc = ro_protect(at, found_size - reserve, Perm_Rw);
     if (R_FAILED(rc)) {
         nx2_log("[spare] %u MB of the process's own code at %p have no access, and kaiHEN's loader service does not hand them over (%x%s): they stay as they are, "
