@@ -322,6 +322,14 @@ static u32 applet_state, applet_event;  // ICommonStateGetter's object, and the 
 static u32 applet_funcs;                // IApplicationFunctions's object (returned by IApplicationProxy command 20)
 static u32 applet_asked, applet_asked_cmd;  // the object and command the request being sent asks of
 static int applet_message = 1;          // the first message is still to be given (below)
+#ifdef NX2_LOADER
+// The Switch 2's code for Switch games (a game folder with compat) opens a session of appletOE of its own, after the SDK's,
+// and the console gives a program two at most: the host library's and the SDK's, so it was refused (sm 0x615, out of
+// sessions) and the code ended the program (console, 2026-12-12 07:36). The SDK's own session is never used (every message on
+// it goes to the host library's), so it is closed then, and the code's session is its own: sent on as it is, not redirected.
+extern int nx2_compat;
+static int applet_sdk_shut;  // the SDK's own session was closed (its handle is still redirected; closing it again: done)
+#endif
 
 // the answer to a request sent on: which object is the state getter, application functions, and which handle its event
 static void applet_answered(const u8 *m, u32 handle) {
@@ -955,7 +963,32 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
     // Metroid Prime 4 waited for good in one, right after a transfer memory of 12 MB, 2026-12-11)
     if (nx2_ipclog) nx2_log("[ipc] %s (handle %x) type %u command %d%s%s: sent, from %s+%x\n", who, (u64)h, (u64)type, (s64)(s32)cmd,
                             asks_service ? " " : "", asks_service ? text : "", module, off);
-    const u32 rc = forced ? 0 : svcSendSyncRequest(h);
+#if defined(__SWITCH2__) && defined(NX2_LOADER)
+    int compat_applet = 0;
+    if (asks_service && nx2_compat && applet_sdk && text[0] == 'a' && text[1] == 'p' && text[2] == 'p' && text[3] == 'l' &&
+        text[4] == 'e' && text[5] == 't' && text[6] == 'O' && text[7] == 'E' && !text[8]) {
+        if (!applet_sdk_shut) {
+            const u32 shut = svcCloseHandle(applet_sdk);
+            applet_sdk_shut = 1;
+            nx2_log("[applet] appletOE asked again (the Switch 2's code for Switch games): the SDK's own unused session (%x) closed "
+                    "first (%x), so the system has a place for it\n", (u64)applet_sdk, (u64)shut);
+        }
+        compat_applet = 1;
+    }
+#endif
+    u32 rc = forced ? 0 : svcSendSyncRequest(h);
+#if defined(__SWITCH2__) && defined(NX2_LOADER)
+    // (the place of the session closed above is the system's again only once the applet service has seen it closed: until then
+    // sm still says "out of sessions" (0x615). Asked again for half a second at most.)
+    for (int k = 0; compat_applet && !rc && !q && type >= 16 && short_result(m) == 0x615 && k < 50; k++) {
+        svcSleepThread(10000000);
+        for (u32 j = 0; j < 0x100; j++) m[j] = asked[j];
+        rc = svcSendSyncRequest(h);
+        if (rc || short_result(m) != 0x615)
+            nx2_log("[applet] appletOE given to the Switch 2's code for Switch games after %u more tries (%x, %x)\n", (u64)k + 1, (u64)rc,
+                    (u64)(rc ? 0 : short_result(m)));
+    }
+#endif
     if (forced) {  // (<folder>/refuse: as if sm: had said "not allowed")
         for (u32 k = 0; k < 0x100; k++) m[k] = 0;
         if (q) put32(m + 4, 8), put32(m + 16, 0x4F434653), put32(m + 24, 0x1015);
@@ -1080,6 +1113,11 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
         if (is_sm && cmd == 1) {
             session_set(got, text, NULL, ~0u);
 #ifdef __SWITCH2__
+#ifdef NX2_LOADER
+            if (compat_applet)
+                nx2_log("[applet] the Switch 2's code for Switch games has its own appletOE session (%x): not redirected\n", (u64)got);
+            else
+#endif
             if (text[0] == 'a' && text[1] == 'p' && text[2] == 'p' && text[3] == 'l' && text[4] == 'e' && text[5] == 't') applet_named(got);
 #endif
         }
@@ -1193,6 +1231,12 @@ int nx2_svc(u64 *r, u32 n) {
     }
     if (n == 0x16) {
         session_forget((u32)r[0]);  // CloseHandle
+#if defined(__SWITCH2__) && defined(NX2_LOADER)
+        if (applet_sdk_shut && (u32)r[0] == applet_sdk) {  // (closed already, above)
+            r[0] = 0;
+            return 1;
+        }
+#endif
         if (nx2_bcat_is_prog_handle((u32)r[0])) {
             nx2_bcat_close_prog_handle(&bcat_state, (u32)r[0]);
             r[0] = 0;
