@@ -529,6 +529,17 @@ static void stood_set(u32 h, int domain, u32 index, const char *service) {
     name[n] = 0;
     session_set(h, name, NULL, ~0u);
 }
+// The place of a service stood in for before (its name written there), or STOOD. (A place is claimed before its name is written:
+// a second thread that asks for the same service in between claims one of its own, which does no harm.)
+static u32 stood_again(const char *service) {
+    const u32 count = __atomic_load_n(&stood_count, __ATOMIC_ACQUIRE);
+    for (u32 i = 0; i < count && i < STOOD; i++) {
+        u32 same = stood[i].name[0] != 0;
+        for (u32 k = 0; k < 9 && same; k++) same = stood[i].name[k] == service[k];
+        if (same) return i;
+    }
+    return STOOD;
+}
 // Where "done, with nothing" is the wrong answer, by the service: what its own answer is when it has nothing to give.
 //   bcat (data sent to a game from the network): a file or a folder of it asked for by name isn't there, said with the result
 //   the system's own service gives on a console that has none (147a; seen, 2026-11-25). Told "done", a game went on to read the
@@ -571,7 +582,7 @@ static int stood_plain(const char *service, u32 cmd, u32 *out0, u32 *out1) {
 // a request on such a session, answered here
 static void stood_answer(u64 *r, u8 *m, u32 h, const char *who) {
     const u32 type = rd32(m) & 0xFFFF, index = (u32)(who[2] - 'A') % STOOD;
-    const u8 *q = payload(m, "SFCI");
+    const u8 *q = type >= 16 ? NULL : payload(m, "SFCI");  // (a leftover "SFCI" is not this message's: see send_sync)
     const int tipc = !q && type >= 16;
     const int domain = !tipc && who[1] == 'd', control = !tipc && (type == 5 || type == 7);
     const u32 cmd = q ? rd32(q + 8) : tipc ? type - 16 : ~0u;
@@ -754,7 +765,7 @@ static int audio_root_dispatch(u64 *r, u8 *m, u32 root) {
 // session that is given is closed again at once.
 static int family_given(u8 *m, const u8 *asked, u32 sm, const char *name) {
     static const char *const ends[] = {"", ":u", ":user", ":a", ":s", ":r", ":m", ":su", ":sc", ":c", ":e", ":app", ":u0", ":u1", ":sys", ":t", ":d"};
-    const u8 *q = payload(asked, "SFCI");
+    const u8 *q = (rd32(asked) & 0xFFFF) >= 16 ? NULL : payload(asked, "SFCI");  // (see send_sync)
     const u32 at = q ? (u32)(q - asked) + 16 : 8;
     u32 stem = 0;
     while (name[stem] && name[stem] != ':') stem++;
@@ -789,8 +800,10 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
     // (payload() finds an "SFCI" anywhere in the buffer, also one an earlier message left there: a message in the newer, shorter
     // form (TIPC, type 16 and up) was then read as the older one: its command and result read from the leftover, and sent the
     // long way or the short by chance. Seen in Metroid Prime 4's log, 2026-12-12, where every answer of the GPU's sessions read
-    // "result 0", a refusal too. For a game with compat the type decides; other games as before.)
-    const u8 *q = COMPAT && type >= 16 ? NULL : payload(m, "SFCI");
+    // "result 0", a refusal too. The type decides, for every game: in Ocarina of Time a thread's request to sm: for auddmg:u, made
+    // again when Link hums, was read so (a leftover "SFCI" of the thread's earlier requests), was not seen as one, got the
+    // system's refusal instead of the stand-in, and the SDK ended the game on it (0xa99, 2026-12-12 18:36).)
+    const u8 *q = type >= 16 ? NULL : payload(m, "SFCI");
     u32 cmd = q ? rd32(q + 8) : ~0u;
     char text[9] = {0};
     for (u32 k = 0; q && k < 8; k++) text[k] = (q[16 + k] >= 0x20 && q[16 + k] < 0x7F) ? (char)q[16 + k] : 0;
@@ -1147,7 +1160,7 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
             // most of these are nothing; the one a game ends on is named in its report, below)
             nx2_log("[ipc] sm: the service \"%s\" isn't given to the title this was started over (result 1015, not allowed)%s\n", text,
                     forced ? ": made so by <folder>/refuse" : "");
-            u32 mine = 0;
+            u32 mine = 0, again = STOOD;
             u8 refusal[0x100];  // (sm:'s own answer, kept: the looks at the service's family write over it)
             for (u32 k = 0; k < 0x100; k++) refusal[k] = m[k];
             // (aud:u, the audio factory: on a Switch 1 host this service is refused, but audout:u and audren:u
@@ -1173,7 +1186,17 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
                 ;  // (the audio factory, above)
             else if (never_stood(text))
                 nx2_log("[ipc]   and the port can't stand in for that one: a game that needs it needs another game to be started over\n");
-            else if (__atomic_load_n(&stood_count, __ATOMIC_RELAXED) < STOOD && (forced || !family_given(m, asked, h, text))) {
+            else if ((again = stood_again(text)) < STOOD) {
+                // (a service stood in for before, asked for again: its place, with its answers counted anew. Ocarina of Time's SDK
+                // opens auddmg:u for each look at the inputs and closes it after: one place each would have run out; 2026-12-12.)
+                if ((mine = stood_handle()) != 0) {
+                    for (u32 k = 0; k < 256; k++) stood[again].calls[k] = 0;
+                    stood_set(mine, 0, again, text);
+                    static u32 told;
+                    if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 8)
+                        nx2_log("[ipc]   the port stands in for \"%s\" again\n", text);
+                }
+            } else if (__atomic_load_n(&stood_count, __ATOMIC_RELAXED) < STOOD && (forced || !family_given(m, asked, h, text))) {
                 u32 index = __atomic_load_n(&stood_count, __ATOMIC_RELAXED);
                 int claimed = 0;
                 while (index < STOOD) {
