@@ -330,6 +330,11 @@ static int applet_message = 1;          // the first message is still to be give
 extern int nx2_compat;
 static int applet_sdk_shut;  // the SDK's own session was closed (its handle is still redirected; closing it again: done)
 #endif
+#if defined(__SWITCH2__) && defined(NX2_LOADER)
+#define COMPAT nx2_compat
+#else
+#define COMPAT 0
+#endif
 
 // the answer to a request sent on: which object is the state getter, application functions, and which handle its event
 static void applet_answered(const u8 *m, u32 handle) {
@@ -463,10 +468,16 @@ static void bytes_said(const char *what, const u8 *m);
 #else
 static void bytes_said(const char *what, const u8 *m) { (void)what, (void)m; }  // (a Switch 2 port's: nothing is refused on a Switch)
 #endif
-static int bytes_wanted(const char *who) {
+static u8 bytes_kinds[4096];  // (how many of each kind were logged: a TIPC type, or 2048 + a CMIF command)
+static int bytes_wanted(const char *who, u32 type, u32 cmd) {
     if (!nx2_ipcbytes[0]) return 0;
     const char *n = who[0] == '~' ? who + 3 : who;
-    return starts(n, nx2_ipcbytes) && __atomic_fetch_sub(&bytes_budget, 1, __ATOMIC_RELAXED) - 1 < 240;
+    if (!starts(n, nx2_ipcbytes)) return 0;
+    // (at most 8 of each kind: Metroid Prime 4's GPU requests, made by the hundred, used up the budget before its display's, 08:49)
+    const u32 kind = type >= 16 ? (type & 2047) : 2048 + (cmd & 2047);
+    if (bytes_kinds[kind] >= 8) return 0;
+    bytes_kinds[kind]++;  // (two threads at once may log a ninth: no harm)
+    return __atomic_fetch_sub(&bytes_budget, 1, __ATOMIC_RELAXED) - 1 < 240;
 }
 char nx2_refuse[200];  // (<folder>/refuse: services to treat as refused, names with spaces between. A try, to see a stand-in at work.)
 enum { STOOD = 24 };
@@ -774,8 +785,12 @@ static int family_given(u8 *m, const u8 *asked, u32 sm, const char *name) {
 static void send_sync(u64 *r, const char *module, u64 off, int log) {
     u8 *m = tls();
     u32 h = (u32)r[0];
-    const u8 *q = payload(m, "SFCI");
     const u32 type = rd32(m) & 0xFFFF;
+    // (payload() finds an "SFCI" anywhere in the buffer, also one an earlier message left there: a message in the newer, shorter
+    // form (TIPC, type 16 and up) was then read as the older one: its command and result read from the leftover, and sent the
+    // long way or the short by chance. Seen in Metroid Prime 4's log, 2026-12-12, where every answer of the GPU's sessions read
+    // "result 0", a refusal too. For a game with compat the type decides; other games as before.)
+    const u8 *q = COMPAT && type >= 16 ? NULL : payload(m, "SFCI");
     u32 cmd = q ? rd32(q + 8) : ~0u;
     char text[9] = {0};
     for (u32 k = 0; q && k < 8; k++) text[k] = (q[16 + k] >= 0x20 && q[16 + k] < 0x7F) ? (char)q[16 + k] : 0;
@@ -789,7 +804,7 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
         }
     }
     if (who[0] == '~') {  // (a session of the port's own, in place of a service the started-over title may not open)
-        const int said = bytes_wanted(who);
+        const int said = bytes_wanted(who, type, cmd);
         if (said) nx2_log("[ipc] %s (handle %x), the port's own:\n", who, (u64)h), bytes_said("asked", m);
         if (starts(who + 3, "bcat")) {
             Nx2BcatReq breq;
@@ -850,7 +865,8 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
 #ifdef NX2_GAME_MB
     // (A Switch 2 SDK's messages in the shorter form to anything but sm:, its graphics driver's by the hundred for each picture:
     // none is this port's to answer or to learn a session from. Sent as they are.)
-    if (!is_sm && !q && type >= 16 && !log) {
+    // (Not for a game with compat: its GPU requests are looked at below (gpu_103), and a refusal is logged.)
+    if (!is_sm && !q && type >= 16 && !log && !COMPAT) {
         r[0] = svcSendSyncRequest(h);
         return;
     }
@@ -954,7 +970,7 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
         return;
     }
 #endif
-    const int bytes = bytes_wanted(who);
+    const int bytes = bytes_wanted(who, type, cmd);
     if (bytes) nx2_log("[ipc] %s (handle %x) type %u command %d:\n", who, (u64)h, (u64)type, (s64)(s32)cmd), bytes_said("asked", m);
     u8 asked[0x100];
     const int asks_service = is_sm && cmd == 1, forced = asks_service && nx2_refuse[0] && listed(nx2_refuse, text);
