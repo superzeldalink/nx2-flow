@@ -67,7 +67,7 @@ By default, **nx2-flow** runs games through **kaiHEN LayeredFS**, which swaps an
 
 ## This fork: games over a Switch 1 host
 
-The game loader of this fork (`loader/`) runs a Switch 2 game's NUP inside a Switch 1 host title, Civ VII. The host is started holding R, on [this fork of kaiHEN](https://github.com/superzeldalink/kaihen). A game there has about 5.9 GB instead of the roughly 9 GB a Switch 2 game expects, and only the services the host title may use. What the loader adds:
+The game loader of this fork (`loader/`) runs a Switch 2 game's NUP inside a Switch 1 host title, Civ VII. The host is started holding R, on [this fork of kaiHEN](https://github.com/superzeldalink/kaihen). A game there has about 6 GB instead of the roughly 9 GB a Switch 2 game expects, and only the services the host title may use. What the loader adds:
 
 - **Memory:** the game's code goes in the host's spare code pages (freed by kaiHEN's `.stub` files). The game is told how much memory it really has, and a game whose heaps don't fit gets a memory table. The tables are built from the game's own heap list and measurements on the console, with [nx2-over-civ7](https://github.com/superzeldalink/nx2-over-civ7)'s tools. The loader tries each table and takes it back by itself if the game stops starting.
 - **Services the host lacks:** the loader stands in for the Switch 2 services Civ VII may not use, or passes them on to the Switch 1 ones it may: the microphone through `audin:u`, sound through `audout:u`/`audren:u`.
