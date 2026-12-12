@@ -655,9 +655,11 @@ static void stood_answer(u64 *r, u8 *m, u32 h, const char *who) {
 // ---------------------------------------------------------------- audio factory
 // A fake aud:u session backed by audout:u and audren:u from the game's own SM. On a Switch 1 host the unified audio service
 // (aud:u) is refused, but the two manager services it fronts are given; a game's SDK that opens aud:u is given a session of this
-// port's own instead, and its requests to open the managers are routed to the real ones (2026-12-02).
+// port's own instead, and its requests to open the managers are routed to the real ones (2026-12-02). The microphone's manager
+// (command 0) goes to audin:u, which Civ VII is given too: Welcome Tour's noise level lists the microphones (ListAudioIns) and
+// ended on the request answered "bad input" before (2026-12-13).
 static struct { u32 root; u32 sm; } audio_roots[8];
-static const char *const audio_mgr_names[] = {"audout:u", "audren:u"};
+static const char *const audio_mgr_names[] = {"audin:u", "audout:u", "audren:u"};  // (aud:u's commands 0, 1 and 2)
 
 static void audio_forget(u32 handle) {
     if (!handle) return;
@@ -691,7 +693,7 @@ static int audio_root_sm(u32 root, u32 *sm) {
     sessions_give();
     return found;
 }
-// Ask the game's own SM session for one of the two audio managers (0: audout:u, 1: audren:u).
+// Ask the game's own SM session for one of the audio managers (0: audin:u, 1: audout:u, 2: audren:u).
 static u32 audio_open_manager(u32 sm, u32 index, u32 *manager) {
     TipcService session;
     tipcCreate(&session, sm);
@@ -746,9 +748,9 @@ static int audio_root_dispatch(u64 *r, u8 *m, u32 root) {
     } else if (sm && control && (command == 2 || command == 4)) {  // CloneCurrentObject / CloneCurrentObjectEx
         moved = audio_root_create(sm);
         if (moved) { session_set(moved, "~nAaud:u", NULL, ~0u); rc = 0; }
-    } else if (!control && (command == 1 || command == 2) && ((is_tipc && no_desc) || cmif_ok)) {
-        // command 1: open audout:u, command 2: open audren:u
-        const u32 idx = command - 1;
+    } else if (!control && command <= 2 && ((is_tipc && no_desc) || cmif_ok)) {
+        // command 0: open audin:u, command 1: open audout:u, command 2: open audren:u
+        const u32 idx = command;
         rc = sm ? audio_open_manager(sm, idx, &moved) : 0xE401;
         if (R_SUCCEEDED(rc)) session_set(moved, audio_mgr_names[idx], NULL, ~0u);
         else moved = 0;
@@ -1167,7 +1169,7 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
             // are given directly; a fake aud:u session routes the game's requests to them, 2026-12-02)
             if (text[0] == 'a' && text[1] == 'u' && text[2] == 'd' && text[3] == ':' && text[4] == 'u' && !text[5]) {
                 int both = 1;
-                for (u32 i = 0; i < 2 && both; i++) {
+                for (u32 i = 1; i <= 2 && both; i++) {  // (audout:u and audren:u: the factory is made for them; audin:u when asked)
                     u32 probe = 0;
                     if (R_SUCCEEDED(audio_open_manager(h, i, &probe)) && probe)
                         svcCloseHandle(probe);
