@@ -54,7 +54,7 @@ static char home[40] = "/nx2-flow/unknown";
 static char module_names[MODULES][12];
 // The Switch 2's code for Switch games (system title 0400000000000837: compat0 nnCompatTrampoline, compat1 nnCompatThin,
 // compat2 nnCompat), loaded after a Switch game's main as the console's loader does, when the game's folder has a file "compat"
-// and the three are in sdmc:/nx2-flow/compat/ (made on the PC from the console's own memory, nx2-fit/adhoc/compat-2026-12-12).
+// and the three are in sdmc:/nx2-flow/compat/ (made on the PC from the console's own memory, nx2-fit/adhoc/compat).
 // They stand in for the SDK's graphics (nv::, nvn, nn::vi), whose service, nvdrv, no one serves on a Switch 2.
 int nx2_compat;
 // Each module's api_info (the NSO header's: where in the module, how long): the strings that name its SDK, which the compat code reads.

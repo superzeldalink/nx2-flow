@@ -11,8 +11,8 @@
 // its description changes (size, levels, block height, its levels' places), the data is moved down over the level taken out,
 // and the file's relocation table follows the data's new end. A file is changed only when every texture in it is laid exactly
 // as this model says (its table of levels and its size); a file that isn't is left as it is. The same as
-// nx2-fit/adhoc/oot-2026-12-11/texmip.py, which made the files the emulator showed right (the title) and that halved the pool's
-// use at the first scene; the workspace's nx2-fit/adhoc/oot-2026-12-11/texhalf_test.py checks this against that, file by file.
+// nx2-fit/adhoc/oot/texmip.py, which made the files the emulator showed right (the title) and that halved the pool's
+// use at the first scene; the workspace's nx2-fit/adhoc/oot/texhalf_test.py checks this against that, file by file.
 //
 // The SDK may relocate a file again after unrelocating it: a file done here is marked in its relocation table's word at +0x0C,
 // which the SDK's Relocate and Unrelocate don't read (they read +4, +8 and the sections from +0x10), and isn't done twice.
