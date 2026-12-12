@@ -8,6 +8,9 @@
 
 **nx2-flow** is a visual game launcher and library manager for Nintendo Switch 2 running **kaiHEN**. Drop your game dumps onto your SD card and swap them out with an installed game.
 
+> [!NOTE]
+> **This is a fork** of [Olmectron/nx2-flow](https://github.com/Olmectron/nx2-flow). Its game loader runs Switch 2 games inside a Switch 1 host title, **Civ VII**, started holding R on kaiHEN. Setup, tools and the list of tested games are in **[nx2-over-civ7](https://github.com/superzeldalink/nx2-over-civ7)**. See [This fork](#this-fork-games-over-a-switch-1-host) below.
+
 ![nx2-flow default shelf view](docs/shelf.jpg)
 
 | | | |
@@ -62,6 +65,22 @@ By default, **nx2-flow** runs games through **kaiHEN LayeredFS**, which swaps an
 
 ---
 
+## This fork: games over a Switch 1 host
+
+The game loader of this fork (`loader/`) runs a Switch 2 game's NUP inside a Switch 1 host title, Civ VII. The host is started holding R, on [this fork of kaiHEN](https://github.com/superzeldalink/kaihen). A game there has about 5.9 GB instead of the roughly 9 GB a Switch 2 game expects, and only the services the host title may use. What the loader adds:
+
+- **Memory:** the game's code goes in the host's spare code pages (freed by kaiHEN's `.stub` files). The game is told how much memory it really has, and a game whose heaps don't fit gets a memory table. The tables are built from the game's own heap list and measurements on the console, with [nx2-over-civ7](https://github.com/superzeldalink/nx2-over-civ7)'s tools. The loader tries each table and takes it back by itself if the game stops starting.
+- **Services the host lacks:** the loader stands in for the Switch 2 services Civ VII may not use, or passes them on to the Switch 1 ones it may: the microphone through `audin:u`, sound through `audout:u`/`audren:u`.
+- **Switch 1 programs** (`compat`): the console's own Switch 1 support modules are loaded after the game, with workarounds for two GPU memory requests the console refuses there.
+- **Per-game switches** in `/nx2-flow/<title id>/`, such as `texhalf` (smaller textures), `nowait` (logging never makes the game wait) and `mic` (the console's microphone). They're all listed in [Files in a game's folder](docs/wiki/Game-folder-files.md).
+- **Diagnostics:** the game's heaps (`heaps.txt`), a thread recorder, the console's crash report of the last run (`report.txt`), and logs of service messages.
+
+`loader/runtime/lazy.c` is an experiment that gives the game's heap memory only when it is first touched. The retail kernel ends a program at such a fault, so it is off unless a `lazy` file is in the game's folder.
+
+Tested on one console: Switch 2, system 23.0.1, kaiHEN 20261202.1 with this fork's changes, Civ VII as host. GameShare can't work over Civ VII, because Civ VII may not use the streaming service.
+
+---
+
 ## Documentation
 
 Full guides and format references are in [`docs/wiki/`](docs/wiki/Home.md):
@@ -76,6 +95,7 @@ Full guides and format references are in [`docs/wiki/`](docs/wiki/Home.md):
 | [Game Card Backup](docs/wiki/Game-card-backup.md) & [Companion App](docs/wiki/Companion-app.md) | Dumping cartridges and using the desktop manager |
 | [Styles](docs/wiki/Styles.md) · [layout.js](docs/wiki/Style-layout-js.md) · [Assets](docs/wiki/Style-files-guide.md) · [3D Models](docs/wiki/Style-models.md) | Creating custom themes, scripts, audio, and 3D models |
 | [FAQ](docs/wiki/FAQ.md) & [Internal Layout](docs/layout.md) | Common questions, `.nup` [LZ4B compression](docs/nup-lz4b.md), and on-card internals |
+| [Automatic changes](docs/wiki/Automatic-changes.md) & [Files in a game's folder](docs/wiki/Game-folder-files.md) | This fork: what the loader changes by itself, and the per-game switch files |
 
 ---
 
