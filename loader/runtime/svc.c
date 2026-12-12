@@ -982,7 +982,9 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
     // graphics device's number) and at 0x1c the number of an event that the service signals once done. Saved here, so that a
     // refusal can be asked again as 101 below.)
     u8 gpu_asked[0x20];
-    const int gpu_103 = nx2_compat && !q && type == 0x77 && (rd32(m + 4) & 0x3FF) == 6 && starts(who, "appletOE.");
+    // (type 119 is TIPC whatever else the buffer holds: payload() finds an "SFCI" left there by an earlier message, so q is no
+    // test of it. With "!q" here this never ran on the console, 08:43)
+    const int gpu_103 = nx2_compat && type == 0x77 && (rd32(m + 4) & 0x3FF) == 6 && starts(who, "appletOE.");
     for (u32 k = 0; gpu_103 && k < 0x20; k++) gpu_asked[k] = m[k];
 #endif
     u32 rc = forced ? 0 : svcSendSyncRequest(h);
