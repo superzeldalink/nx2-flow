@@ -457,7 +457,7 @@ static int applet_ipc(u8 *m, u32 *h, u32 type, u32 cmd) {
 // the refusal stands, and the report says so.
 static int starts(const char *n, const char *with);
 char nx2_ipcbytes[12];  // (<folder>/ipcbytes: a service's name, or its beginning: the bytes of what is asked of it and answered are logged)
-static u32 bytes_budget = 80;
+static u32 bytes_budget = 240;  // (80 until 2026-12-12: Metroid Prime 4 used them all up before its crash)
 #ifdef __SWITCH2__
 static void bytes_said(const char *what, const u8 *m);
 #else
@@ -466,7 +466,7 @@ static void bytes_said(const char *what, const u8 *m) { (void)what, (void)m; }  
 static int bytes_wanted(const char *who) {
     if (!nx2_ipcbytes[0]) return 0;
     const char *n = who[0] == '~' ? who + 3 : who;
-    return starts(n, nx2_ipcbytes) && __atomic_fetch_sub(&bytes_budget, 1, __ATOMIC_RELAXED) - 1 < 80;
+    return starts(n, nx2_ipcbytes) && __atomic_fetch_sub(&bytes_budget, 1, __ATOMIC_RELAXED) - 1 < 240;
 }
 char nx2_refuse[200];  // (<folder>/refuse: services to treat as refused, names with spaces between. A try, to see a stand-in at work.)
 enum { STOOD = 24 };
@@ -975,6 +975,15 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
         }
         compat_applet = 1;
     }
+    // (Metroid Prime 4, 2026-12-12: the GPU service's worker session refused nnCompat's request 103 (TIPC type 119) for the first
+    // 8 KB it made GPU memory of (result 0x2f3, module 243 description 1), and the game crashed right after. 103 is not on
+    // Switchbrew's list for that session; 101 (CreateGpuMemory) is, the same two addresses and two bytes, and it is what a Switch 2
+    // game's own SDK asks, which the console grants. nnCompat's 103 differs in its last eight bytes: a byte at 0x18 (here 2, the
+    // graphics device's number) and at 0x1c the number of an event that the service signals once done. Saved here, so that a
+    // refusal can be asked again as 101 below.)
+    u8 gpu_asked[0x20];
+    const int gpu_103 = nx2_compat && !q && type == 0x77 && (rd32(m + 4) & 0x3FF) == 6 && starts(who, "appletOE.");
+    for (u32 k = 0; gpu_103 && k < 0x20; k++) gpu_asked[k] = m[k];
 #endif
     u32 rc = forced ? 0 : svcSendSyncRequest(h);
 #if defined(__SWITCH2__) && defined(NX2_LOADER)
@@ -987,6 +996,45 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
         if (rc || short_result(m) != 0x615)
             nx2_log("[applet] appletOE given to the Switch 2's code for Switch games after %u more tries (%x, %x)\n", (u64)k + 1, (u64)rc,
                     (u64)(rc ? 0 : short_result(m)));
+    }
+    // (103 refused: asked again as 101, first with the byte nnCompat sent at 0x18 where the SDK puts its byte (0x1c), then with 0.
+    // A grant is handed to nnCompat as its own answer: type 119 again, the result and the memory's number in their places. The
+    // event nnCompat then waits for was signalled by the service with the refusal (it went on at once, 08:22). Two refusals leave
+    // the first answer as it was.)
+    if (gpu_103 && !rc && rd32(m) == 0x77 && rd32(m + 8) == 0x2F3) {
+        u8 refused[0x10];
+        for (u32 k = 0; k < 0x10; k++) refused[k] = m[k];
+        static u32 gpu_said;  // (the first 8 in full; nnCompat makes GPU memory again and again)
+        const int tell = __atomic_fetch_add(&gpu_said, 1, __ATOMIC_RELAXED) < 8;
+        u64 there = 0, held = 0;
+        svcGetInfo(&there, 31, CUR_PROCESS_HANDLE, 0), svcGetInfo(&held, 32, CUR_PROCESS_HANDLE, 0);
+        MemoryInfo mi = {0};
+        u32 pi = 0;
+        const u64 at = (u64)rd32(gpu_asked + 8) | (u64)rd32(gpu_asked + 12) << 32;
+        svcQueryMemory(&mi, &pi, at);
+        if (tell)
+            nx2_log("[gpu] request 103 for GPU memory [%x, %x] (byte %x, event %u) refused: %x. The memory: type %x, attribute %x, access %x, "
+                "in a piece at %x of %x bytes; memory for graphics in this program's name: %u MB, %u KB in use\n",
+                at, (u64)rd32(gpu_asked + 16) | (u64)rd32(gpu_asked + 20) << 32, (u64)gpu_asked[0x18], (u64)rd32(gpu_asked + 0x1c), (u64)0x2F3,
+                (u64)mi.type, (u64)mi.attr, (u64)mi.perm, mi.addr, mi.size, there >> 20, held >> 10);
+        int given = 0;
+        for (int way = 0; way < 2 && !given; way++) {
+            for (u32 k = 0; k < 0x20; k++) m[k] = gpu_asked[k];
+            put32(m, 0x75);  // (command 101)
+            m[0x18] = m[0x19] = m[0x1A] = m[0x1B] = 0;
+            put32(m + 0x1C, way ? 0 : gpu_asked[0x18]);
+            const u32 rc2 = svcSendSyncRequest(h);
+            const u32 res = rc2 ? rc2 : rd32(m + 8);
+            given = !rc2 && rd32(m) == 0x75 && !res;
+            if (given && tell)
+                nx2_log("[gpu]   asked again as 101 (CreateGpuMemory), its byte %x: granted, the memory's number %x\n",
+                        (u64)(way ? 0 : gpu_asked[0x18]), (u64)rd32(m + 12));
+            else if (!given && tell)
+                nx2_log("[gpu]   asked again as 101 (CreateGpuMemory), its byte %x: %x\n", (u64)(way ? 0 : gpu_asked[0x18]), (u64)res);
+        }
+        if (given) put32(m, 0x77);
+        else
+            for (u32 k = 0; k < 0x10; k++) m[k] = refused[k];
     }
 #endif
     if (forced) {  // (<folder>/refuse: as if sm: had said "not allowed")
