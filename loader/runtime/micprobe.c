@@ -28,21 +28,33 @@ static u64 ms_since(u64 t0) {
     return (armGetSystemTick() - t0) * 1000 / armGetSystemTickFreq();
 }
 
-// One service, from sm: on a session of this probe's own.
-static Result sm_get(const char *service, Handle *out) {
+// One service, from sm: on a session of this probe's own. RegisterClient and GetServiceHandle as libnx sends them (CMIF, with
+// the PID and an 8-byte placeholder), the form the loader's own library uses on the console. (The first try sent RegisterClient
+// as TIPC with that placeholder: the console's sm: closed the session, f601; the emulator took it. 2026-12-12 20:07.) If the CMIF
+// RegisterClient is refused, TIPC's, without the placeholder, on a new session.
+static Result sm_get(const char *service, Handle *out, Result *cmif_rc) {
     Handle sm = 0;
     Result rc = svcConnectToNamedPort(&sm, "sm:");
     if (R_FAILED(rc)) return rc;
-    TipcService s;
-    tipcCreate(&s, sm);
+    Service s;
+    serviceCreate(&s, sm);
     const u64 pid_placeholder = 0;
-    rc = tipcDispatchIn(&s, 0, pid_placeholder, .in_send_pid = true);  // RegisterClient
+    rc = serviceDispatchIn(&s, 0, pid_placeholder, .in_send_pid = true);  // RegisterClient (CMIF)
+    *cmif_rc = rc;
+    const SmServiceName name = smEncodeName(service);
+    *out = 0;
     if (R_SUCCEEDED(rc)) {
-        const SmServiceName name = smEncodeName(service);
-        *out = 0;
-        rc = tipcDispatchIn(&s, 1, name, .out_handle_attrs = {SfOutHandleAttr_HipcMove}, .out_handles = out);  // GetServiceHandle
-        if (R_SUCCEEDED(rc) && !*out) rc = 0xE401;
+        rc = serviceDispatchIn(&s, 1, name, .out_handle_attrs = {SfOutHandleAttr_HipcMove}, .out_handles = out);  // GetServiceHandle (CMIF)
+    } else {
+        svcCloseHandle(sm), sm = 0;
+        rc = svcConnectToNamedPort(&sm, "sm:");
+        if (R_FAILED(rc)) return rc;
+        TipcService t;
+        tipcCreate(&t, sm);
+        rc = tipcDispatch(&t, 0, .in_send_pid = true);  // RegisterClient (TIPC)
+        if (R_SUCCEEDED(rc)) rc = tipcDispatchIn(&t, 1, name, .out_handle_attrs = {SfOutHandleAttr_HipcMove}, .out_handles = out);
     }
+    if (R_SUCCEEDED(rc) && !*out) rc = 0xE401;
     svcCloseHandle(sm);
     return rc;
 }
@@ -71,9 +83,10 @@ static void probe(void *arg) {
     (void)arg;
     const u64 t0 = armGetSystemTick();
     Handle h = 0;
-    Result rc = sm_get("audin:u", &h);
-    nx2_log("[mic-probe] sm: audin:u: %x, after %u ms%s\n", (u64)rc, ms_since(t0),
-            R_SUCCEEDED(rc) ? "" : ": no microphone can be given this way");
+    Result registered = 0;
+    Result rc = sm_get("audin:u", &h, &registered);
+    nx2_log("[mic-probe] sm: RegisterClient %x; audin:u: %x, after %u ms%s\n", (u64)registered, (u64)rc, ms_since(t0),
+            R_SUCCEEDED(rc) ? "" : ": no microphone this way");
     if (R_FAILED(rc)) return;
     Service manager;
     serviceCreate(&manager, h);
