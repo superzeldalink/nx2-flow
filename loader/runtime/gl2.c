@@ -751,6 +751,8 @@ void *nx2_override(const char *name) {
         if (v) return v;
         v = nx2_texhalf_override(name);  // (<folder>/texhalf: textures without their largest level; texhalf.c)
         if (v) return v;
+        v = nx2_mic_override(name);  // (a microphone stream the game never opened: answered as stopped; mic.c)
+        if (v) return v;
     }
     static const struct {
         const char *name;

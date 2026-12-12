@@ -192,6 +192,7 @@ u8 *nx2_texhalf_file(u8 *file, u32 smallest);  // a texture file before its relo
 
 // gl2.c (Switch 2): the game's imports that go to the host's OpenGL, or nowhere, in place of the SDK's graphics driver
 void *nx2_override(const char *name);  // what an import of this name is bound to, or null: the modules' own
+void *nx2_mic_override(const char *name);    // mic.c: the game's microphone streams, null-safe
 void *nx2_audio_override(const char *name);  // audio2.c: the same for the game's sound
 void *nx2_nvn_override(const char *name);    // nvn2.c: the same for a game that draws with NVN
 void *nx2_through_host(void *target);        // a host function, as the game may call it (through nx2_host_call)
