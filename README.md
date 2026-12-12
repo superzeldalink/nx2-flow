@@ -9,7 +9,7 @@
 **nx2-flow** is a visual game launcher and library manager for Nintendo Switch 2 running **kaiHEN**. Drop your game dumps onto your SD card and swap them out with an installed game.
 
 > [!NOTE]
-> **This is a fork** of [Olmectron/nx2-flow](https://github.com/Olmectron/nx2-flow). Its game loader runs Switch 2 games inside a Switch 1 host title, **Civ VII**, started holding R on kaiHEN. Setup, tools and the list of tested games are in **[nx2-over-civ7](https://github.com/superzeldalink/nx2-over-civ7)**. See [This fork](#this-fork-games-over-a-switch-1-host) below. The fork's work is on the branch **`nx2-over-civ7`**; `main` follows upstream.
+> **This is a fork** of [Olmectron/nx2-flow](https://github.com/Olmectron/nx2-flow). Its game loader runs Switch 2 games inside a Switch 1 host title, **Civ VII**, started holding R on kaiHEN. Setup, tools and the list of tested games are in **[nx2-over-civ7](https://github.com/superzeldalink/nx2-over-civ7)**. See [This fork](#this-fork-games-over-a-switch-1-host) below. The fork's work is on the branch **`nx2-over-civ7`**; `main` follows upstream. Over Civ VII, start games with the **game loader**, not through LayeredFS (see below).
 
 ![nx2-flow default shelf view](docs/shelf.jpg)
 
@@ -69,6 +69,7 @@ By default, **nx2-flow** runs games through **kaiHEN LayeredFS**, which swaps an
 
 The game loader of this fork (`loader/`) runs a Switch 2 game's NUP inside a Switch 1 host title, Civ VII. The host is started holding R, on [this fork of kaiHEN](https://github.com/superzeldalink/kaihen/tree/nx2-over-civ7). A game there has about 6 GB instead of the roughly 9 GB a Switch 2 game expects, and only the services the host title may use. What the loader adds:
 
+- **Start games with the game loader, not through LayeredFS.** Over Civ VII a game plays only when it starts with the game loader (`nx2-game.nro`, straight from its NUP file). nx2-flow starts NUP files through LayeredFS by default: set **Settings > Start games** to *With the game loader* (or, for one game, **Y > Start**). If the menu asks **Unpack it for LayeredFS?**, press **B**: that start unpacks the NUP into a folder, deletes the NUP file afterwards, and the game won't play over Civ VII.
 - **Memory:** the game's code goes in the host's spare code pages (freed by kaiHEN's `.stub` files). The game is told how much memory it really has, and a game whose heaps don't fit gets a memory table. The tables are built from the game's own heap list and measurements on the console, with [nx2-over-civ7](https://github.com/superzeldalink/nx2-over-civ7)'s tools. The loader tries each table and takes it back by itself if the game stops starting.
 - **Services the host lacks:** the loader stands in for the Switch 2 services Civ VII may not use, or passes them on to the Switch 1 ones it may: the microphone through `audin:u`, sound through `audout:u`/`audren:u`.
 - **Switch 1 programs** (`compat`): the console's own Switch 1 support modules are loaded after the game, with workarounds for two GPU memory requests the console refuses there.
