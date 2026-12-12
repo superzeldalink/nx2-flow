@@ -1001,7 +1001,14 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
     // (type 119 is TIPC whatever else the buffer holds: payload() finds an "SFCI" left there by an earlier message, so q is no
     // test of it. With "!q" here this never ran on the console, 08:43)
     const int gpu_103 = nx2_compat && type == 0x77 && (rd32(m + 4) & 0x3FF) == 6 && starts(who, "appletOE.");
-    for (u32 k = 0; gpu_103 && k < 0x20; k++) gpu_asked[k] = m[k];
+    // (104 likewise, the memory given back: (its number, an event's number), as 102 DestroyGpuMemory, which the SDK asks; refused
+    // 0x2f3 after Metroid Prime 4's first movie, and nnCompat ended the game at once, 09:05. And the events' handles, from the
+    // GPU session's 12 CreateEvent(number): 102 signals its event once the memory is given back, so the refusal's signal is
+    // taken away first, and nnCompat waits for the right one.)
+    const int gpu_104 = nx2_compat && type == 0x78 && (rd32(m + 4) & 0x3FF) == 2 && starts(who, "appletOE.");
+    const int gpu_event = nx2_compat && type == 28 && (rd32(m + 4) & 0x3FF) == 1 && starts(who, "appletOE.");
+    const u32 gpu_event_number = rd32(m + 8);
+    for (u32 k = 0; (gpu_103 || gpu_104) && k < 0x20; k++) gpu_asked[k] = m[k];
 #endif
     u32 rc = forced ? 0 : svcSendSyncRequest(h);
 #if defined(__SWITCH2__) && defined(NX2_LOADER)
@@ -1051,6 +1058,31 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
                 nx2_log("[gpu]   asked again as 101 (CreateGpuMemory), its byte %x: %x\n", (u64)(way ? 0 : gpu_asked[0x18]), (u64)res);
         }
         if (given) put32(m, 0x77);
+        else
+            for (u32 k = 0; k < 0x10; k++) m[k] = refused[k];
+    }
+    static u32 gpu_events[64];  // (the handle of each event number, as the GPU session's 12 gave it)
+    if (gpu_event && !rc) {
+        const u32 e = answer_handle(m);
+        if (e) gpu_events[gpu_event_number & 63] = e;
+    }
+    if (gpu_104 && !rc && rd32(m) == 0x78 && rd32(m + 8) == 0x2F3) {
+        u8 refused[0x10];
+        for (u32 k = 0; k < 0x10; k++) refused[k] = m[k];
+        static u32 back_said;
+        const int tell = __atomic_fetch_add(&back_said, 1, __ATOMIC_RELAXED) < 8;
+        const u32 memory = rd32(gpu_asked + 8), event = rd32(gpu_asked + 12), e = gpu_events[event & 63];
+        const u32 cleared = e ? svcResetSignal(e) : ~0u;  // (0: the refusal had signalled it; otherwise it hadn't)
+        for (u32 k = 0; k < 0x10; k++) m[k] = gpu_asked[k];
+        put32(m, 0x76);  // (command 102)
+        const u32 rc2 = svcSendSyncRequest(h);
+        const u32 res = rc2 ? rc2 : rd32(m + 8);
+        const int given = !rc2 && rd32(m) == 0x76 && !res;
+        if (tell || !given)
+            nx2_log("[gpu] request 104 giving back GPU memory %x (event %u) refused: 2f3. Its event's signal taken away: %x (handle %x). "
+                    "Asked again as 102 (DestroyGpuMemory): %x%s\n", (u64)memory, (u64)event, (u64)cleared, (u64)e, (u64)res,
+                    given ? ", granted" : "");
+        if (given) put32(m, 0x78);
         else
             for (u32 k = 0; k < 0x10; k++) m[k] = refused[k];
     }
