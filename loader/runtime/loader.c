@@ -987,6 +987,8 @@ void nx2_start(u32 main_thread) {
         nx2_net_watch();
         extern void nx2_recorder_start(void);  // (recorder.c: <folder>/recorder)
         nx2_recorder_start();
+        extern void nx2_micprobe_start(void);  // (micprobe.c: <folder>/micprobe)
+        nx2_micprobe_start();
         FILE *test = fopen(NX2_F("faulttest"), "rb");  // (a fault made on purpose, to see whether one reaches the log at all)
         if (test) {
             fclose(test);
