@@ -17,6 +17,15 @@
 // reads the ring in the format it asked for (Ocarina of Time: 16-bit, one channel, 48 kHz: the mean of the two). A stream of ours
 // keeps its state, format and capacity where the SDK's object keeps them (+0x110, +0x114, +0x120), so the SDK's own getters read
 // them too. The game's calls run on its threads: no C library in them, and no requests (the capture thread makes those).
+//
+// The form with an event (Welcome Tour's noise level, main+1644b4: 16-bit, 2 channels, 48 kHz): the SDK gives the game's event
+// (nn::os::SystemEvent, uninitialized) a readable handle of the stream service, auto clear, managed (sysmix's
+// AcquireStreamDataEventImpl, sdk 0x26d780 of Welcome Tour), signalled once the stream holds the last argument's frames; its
+// close destroys the event (ReleaseStreamDataEventImpl). Without a stream service here, the SDK ended the game at that open
+// (audsmx:u, 1015; 2026-12-13 17:17). With <folder>/mic, a stream of ours: a kernel event of the port's own, its readable side
+// attached to the game's event in the SDK's own way, its writable side signalled by the capture thread when the stream holds that
+// many frames; closed, the game's event is destroyed as the SDK does. Welcome Tour's SDK (20.5) keeps the same offsets as Ocarina
+// of Time's (22.2): state +0x110, format +0x114 (GetInputStreamFormat gives a pointer to it), capacity +0x120.
 #ifdef __SWITCH2__
 #include <switch.h>
 
@@ -47,6 +56,9 @@ typedef struct {
     u32 used;
     u32 reads;
     mic_reader reader;
+    void *event;    // the form with an event: the game's nn::os::SystemEventType, its readable handle ours,
+    Handle signal;  //   whose writable side this is (0: none),
+    s32 threshold;  //   signalled once the stream holds this many frames
 } mic_stream;
 _Static_assert(offsetof(mic_stream, state) == 0x110 && offsetof(mic_stream, format) == 0x114 && offsetof(mic_stream, rate) == 0x11c &&
                    offsetof(mic_stream, capacity) == 0x120,
@@ -77,6 +89,9 @@ static void (*real_set_gain)(in_stream *, float, s64);
 static float (*real_get_gain)(const in_stream *);
 static s32 (*real_list)(char *, s32);
 static u32 (*real_open)(in_stream *, void *, u64, const char *, const u32 *, s32);
+static u32 (*real_open_event)(in_stream *, void *, void *, u64, const char *, const u32 *, s32, s32);
+static void (*os_attach)(void *, Handle, bool, u32);  // nn::os::AttachReadableHandleToSystemEvent (the SDK's: on the game's thread)
+static void (*os_destroy)(void *);                     // nn::os::DestroySystemEvent
 static void (*real_close)(in_stream *);
 static u32 (*real_state)(const in_stream *);
 
@@ -209,21 +224,53 @@ static s32 in_list(char *out, s32 most) {
     if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 4) nx2_log("[mic] the game asks for its microphones: given the console's, \"%s\"\n", device);
     return 1;
 }
+static mic_stream *open_ours(in_stream *s, const char *name, const u32 *format, s32 frames, u32 *rc);
 static u32 in_open(in_stream *s, void *work, u64 work_size, const char *name, const u32 *format, s32 frames) {
     if (!ready_now()) return real_open(s, work, work_size, name, format, frames);
-    if (!s || !format) return 0xA99;
+    u32 rc = 0;
+    open_ours(s, name, format, frames, &rc);
+    return rc;
+}
+static u32 in_open_event(in_stream *s, void *event, void *work, u64 work_size, const char *name, const u32 *format, s32 frames, s32 threshold) {
+    if (!ready_now() || (event && (!os_attach || !os_destroy))) return real_open_event(s, event, work, work_size, name, format, frames, threshold);
+    Handle w = 0, r = 0;
+    if (event && R_FAILED(svcCreateEvent(&w, &r))) {
+        nx2_log("[mic] the game opens a microphone stream with an event, and the port couldn't make one: refused\n");
+        return 0xA99;
+    }
+    u32 rc = 0;
+    mic_stream *m = open_ours(s, name, format, frames, &rc);
+    if (!m) {
+        if (w) svcCloseHandle(w), svcCloseHandle(r);
+        return rc;
+    }
+    if (event) {
+        os_attach(event, r, true, 1);  // (managed: the game's event closes r when destroyed; auto clear, as the SDK attaches it)
+        m->event = event, m->threshold = threshold > 0 ? threshold : 1;
+        *(void **)(m->head + 0x108) = event;  // (where the SDK's object keeps it)
+        __atomic_store_n(&m->signal, w, __ATOMIC_RELEASE);
+        static u32 told;
+        if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 8)
+            nx2_log("[mic]   with an event: signalled once it holds %d frames\n", (s64)m->threshold);
+    }
+    return 0;
+}
+static mic_stream *open_ours(in_stream *s, const char *name, const u32 *format, s32 frames, u32 *rc) {
+    *rc = 0xA99;
+    if (!s || !format) return NULL;
     const u32 sample = format[0], channels = format[1];
     const s32 rate = (s32)format[2];
     if ((sample != MIC_FORMAT_INT16 && sample != MIC_FORMAT_FLOAT) || channels < 1 || channels > 2 || rate < 1000 || rate > 384000) {
         nx2_log("[mic] the game asks for a microphone stream the port can't give: sample format %u, %u channels, %d Hz\n", (u64)sample, (u64)channels,
                 (s64)rate);
-        return 0xA99;
+        return NULL;
     }
     for (u32 k = 0; k < POOL; k++) {
         u32 free_ = 0;
         if (!__atomic_compare_exchange_n(&pool[k].used, &free_, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
         mic_stream *m = &pool[k];
         m->format = sample, m->channels = channels, m->rate = rate, m->capacity = frames > 0 ? frames : rate / 10, m->reads = 0;
+        m->event = NULL, m->signal = 0, m->threshold = 0;
         m->reader.rate = rate, m->reader.channels = (s32)channels, m->reader.format = (s32)sample, m->reader.gain = 1.0f, m->reader.overruns = 0;
         mic_reader_reset(&m->reader, &ring);
         __atomic_store_n(&m->state, 1, __ATOMIC_RELEASE);
@@ -232,10 +279,11 @@ static u32 in_open(in_stream *s, void *work, u64 work_size, const char *name, co
         if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 8)
             nx2_log("[mic] the game opens a microphone stream (\"%s\"): sample format %u, %u channels, %d Hz, %d frames: given one of the port's\n",
                     name ? name : "", (u64)sample, (u64)channels, (s64)rate, (s64)m->capacity);
-        return 0;
+        *rc = 0;
+        return m;
     }
     nx2_log("[mic] the game opens more than %u microphone streams: refused\n", (u64)POOL);
-    return 0xA99;
+    return NULL;
 }
 static void in_close(in_stream *s) {
     mic_stream *m = ours(s);
@@ -245,6 +293,9 @@ static void in_close(in_stream *s) {
     }
     if (__atomic_load_n(&m->state, __ATOMIC_RELAXED) == 2) __atomic_sub_fetch(&wanted, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&m->state, 0, __ATOMIC_RELAXED);
+    const Handle w = __atomic_exchange_n(&m->signal, 0, __ATOMIC_ACQ_REL);
+    if (w) svcCloseHandle(w);
+    if (m->event) os_destroy(m->event), m->event = NULL;  // (as the SDK's close: the event, and the readable handle it manages)
     s->impl = NULL;
     __atomic_store_n(&m->used, 0, __ATOMIC_RELEASE);
 }
@@ -414,6 +465,11 @@ static void capture(void *arg) {
         if (R_FAILED(svcWaitSynchronizationSingle(event, 20000000ull))) continue;
         svcResetSignal(event);
         drain();
+        for (u32 k = 0; k < POOL; k++) {  // (the form with an event: the game's event, once the stream holds its frames)
+            mic_stream *m = &pool[k];
+            const Handle w = __atomic_load_n(&m->signal, __ATOMIC_ACQUIRE);
+            if (w && filled_of(m) >= m->threshold) svcSignalEvent(w);
+        }
     }
 }
 
@@ -458,6 +514,8 @@ void *nx2_mic_override(const char *name) {
         {"_ZN2nn5audio18GetInputStreamGainEPKNS0_15InputStreamTypeE", (void **)&real_get_gain, in_get_gain, 0},
         {"_ZN2nn5audio23ListVirtualInputDevicesEPNS0_15AudioDeviceNameEi", (void **)&real_list, in_list, 1},
         {"_ZN2nn5audio15OpenInputStreamEPNS0_15InputStreamTypeEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEi", (void **)&real_open, in_open, 1},
+        {"_ZN2nn5audio15OpenInputStreamEPNS0_15InputStreamTypeEPNS_2os11SystemEventEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEii",
+         (void **)&real_open_event, in_open_event, 1},
         {"_ZN2nn5audio16CloseInputStreamEPNS0_15InputStreamTypeE", (void **)&real_close, in_close, 1},
         {"_ZN2nn5audio19GetInputStreamStateEPKNS0_15InputStreamTypeE", (void **)&real_state, in_state, 1},
     };
@@ -468,6 +526,11 @@ void *nx2_mic_override(const char *name) {
         void *real = nx2_symbol(name);
         if (!real) return NULL;  // (no module defines it: left to the loader, as before)
         *table[k].real = real;
+        if (table[k].with == (void *)in_open_event) {
+            os_attach = (void (*)(void *, Handle, bool, u32))nx2_symbol("_ZN2nn2os33AttachReadableHandleToSystemEventEPNS0_15SystemEventTypeEjbNS0_14EventClearModeE");
+            os_destroy = (void (*)(void *))nx2_symbol("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE");
+            if (!os_attach || !os_destroy) nx2_log("[mic] the SDK's event functions aren't there: a stream with an event is left to the SDK\n");
+        }
         static int bound;
         if (!bound++)
             nx2_log("[mic] the game's microphone streams: %s (mic.c)\n",
