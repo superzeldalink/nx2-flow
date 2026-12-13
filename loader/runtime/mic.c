@@ -22,9 +22,15 @@
 // (nn::os::SystemEvent, uninitialized) a readable handle of the stream service, auto clear, managed (sysmix's
 // AcquireStreamDataEventImpl, sdk 0x26d780 of Welcome Tour), signalled once the stream holds the last argument's frames; its
 // close destroys the event (ReleaseStreamDataEventImpl). Without a stream service here, the SDK ended the game at that open
-// (audsmx:u, 1015; 2026-12-13 17:17). With <folder>/mic, a stream of ours: a kernel event of the port's own, its readable side
-// attached to the game's event in the SDK's own way, its writable side signalled by the capture thread when the stream holds that
-// many frames; closed, the game's event is destroyed as the SDK does. Welcome Tour's SDK (20.5) keeps the same offsets as Ocarina
+// (audsmx:u, 1015; 2026-12-13 17:17). Welcome Tour waits for it in a multi-wait (InitializeMultiWaitHolder, main+1640c0), so the
+// event needs a kernel handle; and the port can't make one: Civ VII's description doesn't allow CreateEvent (system call 0x45, not
+// in its list: the kernel ended the program at the first try, 2026-12-13 17:28). So, with <folder>/mic, a stream of ours, and for
+// its event a copy of audin's own: IAudioIn's command 4 gives a new copy of its buffer event's readable handle each time it is
+// asked, and audin signals it each time a piece of sound comes back (some 43 ms). The capture thread asks for it (no requests on
+// the game's threads), the game's thread attaches it to the game's event in the SDK's own way (managed, auto clear); closed, the
+// game's event is destroyed as the SDK does (and the copy with it). From the first such stream on, the capture thread keeps audin
+// open and capturing (the copy stays one of a live event), and no longer waits on the event itself: it takes what came back every
+// 10 ms, so the game's clearing of the event takes nothing from it. Welcome Tour's SDK (20.5) keeps the same offsets as Ocarina
 // of Time's (22.2): state +0x110, format +0x114 (GetInputStreamFormat gives a pointer to it), capacity +0x120.
 #ifdef __SWITCH2__
 #include <switch.h>
@@ -56,9 +62,7 @@ typedef struct {
     u32 used;
     u32 reads;
     mic_reader reader;
-    void *event;    // the form with an event: the game's nn::os::SystemEventType, its readable handle ours,
-    Handle signal;  //   whose writable side this is (0: none),
-    s32 threshold;  //   signalled once the stream holds this many frames
+    void *event;  // the form with an event: the game's nn::os::SystemEventType, given a copy of audin's buffer event
 } mic_stream;
 _Static_assert(offsetof(mic_stream, state) == 0x110 && offsetof(mic_stream, format) == 0x114 && offsetof(mic_stream, rate) == 0x11c &&
                    offsetof(mic_stream, capacity) == 0x120,
@@ -231,28 +235,41 @@ static u32 in_open(in_stream *s, void *work, u64 work_size, const char *name, co
     open_ours(s, name, format, frames, &rc);
     return rc;
 }
+static u32 sticky;         // a stream with an event was opened: audin stays open and capturing from then on
+static u32 give_asked;     // 0 nothing asked, 1 asked of the capture thread, 2 answered (give_handle: the copy, or 0)
+static Handle give_handle;
+static u32 give_rc;
+static Handle copy_of_event(void) {  // (on the game's thread: asks the capture thread, which makes the request; at most 3 s)
+    u32 idle = 0;
+    while (!__atomic_compare_exchange_n(&give_asked, &idle, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) idle = 0, svcSleepThread(1000000ull);
+    u32 k = 0;
+    for (; k < 3000 && __atomic_load_n(&give_asked, __ATOMIC_ACQUIRE) != 2; k++) svcSleepThread(1000000ull);
+    Handle h = 0;
+    if (k < 3000) h = give_handle, give_handle = 0;
+    else nx2_log("[mic] the capture thread didn't answer in 3 s: no event for the game's stream\n");
+    __atomic_store_n(&give_asked, 0, __ATOMIC_RELEASE);  // (if it answers later, its copy is closed there: give_asked isn't 1)
+    return h;
+}
+static void close_ours(in_stream *s, mic_stream *m);
 static u32 in_open_event(in_stream *s, void *event, void *work, u64 work_size, const char *name, const u32 *format, s32 frames, s32 threshold) {
     if (!ready_now() || (event && (!os_attach || !os_destroy))) return real_open_event(s, event, work, work_size, name, format, frames, threshold);
-    Handle w = 0, r = 0;
-    if (event && R_FAILED(svcCreateEvent(&w, &r))) {
-        nx2_log("[mic] the game opens a microphone stream with an event, and the port couldn't make one: refused\n");
-        return 0xA99;
-    }
     u32 rc = 0;
     mic_stream *m = open_ours(s, name, format, frames, &rc);
-    if (!m) {
-        if (w) svcCloseHandle(w), svcCloseHandle(r);
-        return rc;
+    if (!m || !event) return rc;
+    __atomic_store_n(&sticky, 1, __ATOMIC_RELEASE);
+    const Handle h = copy_of_event();
+    if (!h) {
+        nx2_log("[mic] audin gave no copy of its event (%x): the game's stream with an event is refused\n", (u64)give_rc);
+        close_ours(s, m);
+        return 0xA99;
     }
-    if (event) {
-        os_attach(event, r, true, 1);  // (managed: the game's event closes r when destroyed; auto clear, as the SDK attaches it)
-        m->event = event, m->threshold = threshold > 0 ? threshold : 1;
-        *(void **)(m->head + 0x108) = event;  // (where the SDK's object keeps it)
-        __atomic_store_n(&m->signal, w, __ATOMIC_RELEASE);
-        static u32 told;
-        if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 8)
-            nx2_log("[mic]   with an event: signalled once it holds %d frames\n", (s64)m->threshold);
-    }
+    os_attach(event, h, true, 1);  // (managed: the game's event closes the copy when destroyed; auto clear, as the SDK attaches it)
+    m->event = event;
+    *(void **)(m->head + 0x108) = event;  // (where the SDK's object keeps it)
+    static u32 told;
+    if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 8)
+        nx2_log("[mic]   with an event: a copy of audin's (handle %x), signalled as sound comes back; the game asks for %d frames at a time\n", (u64)h,
+                (s64)threshold);
     return 0;
 }
 static mic_stream *open_ours(in_stream *s, const char *name, const u32 *format, s32 frames, u32 *rc) {
@@ -270,7 +287,7 @@ static mic_stream *open_ours(in_stream *s, const char *name, const u32 *format, 
         if (!__atomic_compare_exchange_n(&pool[k].used, &free_, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
         mic_stream *m = &pool[k];
         m->format = sample, m->channels = channels, m->rate = rate, m->capacity = frames > 0 ? frames : rate / 10, m->reads = 0;
-        m->event = NULL, m->signal = 0, m->threshold = 0;
+        m->event = NULL;
         m->reader.rate = rate, m->reader.channels = (s32)channels, m->reader.format = (s32)sample, m->reader.gain = 1.0f, m->reader.overruns = 0;
         mic_reader_reset(&m->reader, &ring);
         __atomic_store_n(&m->state, 1, __ATOMIC_RELEASE);
@@ -285,19 +302,20 @@ static mic_stream *open_ours(in_stream *s, const char *name, const u32 *format, 
     nx2_log("[mic] the game opens more than %u microphone streams: refused\n", (u64)POOL);
     return NULL;
 }
+static void close_ours(in_stream *s, mic_stream *m) {
+    if (__atomic_load_n(&m->state, __ATOMIC_RELAXED) == 2) __atomic_sub_fetch(&wanted, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->state, 0, __ATOMIC_RELAXED);
+    if (m->event) os_destroy(m->event), m->event = NULL;  // (as the SDK's close: the event, and the readable handle it manages)
+    s->impl = NULL;
+    __atomic_store_n(&m->used, 0, __ATOMIC_RELEASE);
+}
 static void in_close(in_stream *s) {
     mic_stream *m = ours(s);
     if (!m) {
         real_close(s);  // (the SDK's: null is nothing to close)
         return;
     }
-    if (__atomic_load_n(&m->state, __ATOMIC_RELAXED) == 2) __atomic_sub_fetch(&wanted, 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&m->state, 0, __ATOMIC_RELAXED);
-    const Handle w = __atomic_exchange_n(&m->signal, 0, __ATOMIC_ACQ_REL);
-    if (w) svcCloseHandle(w);
-    if (m->event) os_destroy(m->event), m->event = NULL;  // (as the SDK's close: the event, and the readable handle it manages)
-    s->impl = NULL;
-    __atomic_store_n(&m->used, 0, __ATOMIC_RELEASE);
+    close_ours(s, m);
 }
 static u32 in_state(const in_stream *s) {
     mic_stream *m = ours(s);
@@ -313,7 +331,8 @@ static AudioInBuffer heads[PIECES];
 static Service manager, input;
 static Handle event;
 static u32 in_channels, in_auto = 1;
-static int running;
+static int running;  // audin open and capturing
+static int opened;   // audin open (its session and event), capturing or not
 
 // One service, from sm: on a session of this thread's own (micprobe.c: the form libnx sends, CMIF; TIPC if that is refused).
 static Result sm_get(const char *service, Handle *out) {
@@ -351,9 +370,11 @@ static Result append(AudioInBuffer *b) {
 
 static u64 captured, loudest;
 static u32 starts;
-static int open_and_start(void) {
-    static char in_name[NAME], out_name[NAME];
+static char out_name[NAME];
+static int open_session(void) {
+    static char in_name[NAME];
     memset(in_name, 0, sizeof in_name), memset(out_name, 0, sizeof out_name);
+    out_name[0] = 0;
     memcpy(in_name, device, NAME - 1);
     const struct {
         u32 sample_rate;
@@ -384,7 +405,22 @@ static int open_and_start(void) {
     ring.rate = out.sample_rate;
     event = 0;
     rc = serviceDispatch(&input, 4, .out_handle_attrs = {SfOutHandleAttr_HipcCopy}, .out_handles = &event);
-    if (R_SUCCEEDED(rc)) rc = serviceDispatch(&input, 1);
+    if (R_FAILED(rc)) {
+        nx2_log("[mic] audin: its event: %x: no sound for the game this time\n", (u64)rc);
+        serviceClose(&input);
+        return 0;
+    }
+    opened = 1;
+    return 1;
+}
+static void close_session(void) {
+    if (event) svcCloseHandle(event), event = 0;
+    serviceClose(&input);
+    opened = 0;
+}
+static int open_and_start(void) {
+    if (!opened && !open_session()) return 0;
+    Result rc = serviceDispatch(&input, 1);
     for (u32 k = 0; R_SUCCEEDED(rc) && k < PIECES; k++) {
         heads[k].buffer = buffers + k * PIECE, heads[k].buffer_size = PIECE;
         rc = append(&heads[k]);
@@ -392,18 +428,16 @@ static int open_and_start(void) {
     if (R_FAILED(rc)) {
         nx2_log("[mic] audin: start: %x: no sound for the game this time\n", (u64)rc);
         serviceDispatch(&input, 2);
-        if (event) svcCloseHandle(event), event = 0;
-        serviceClose(&input);
+        close_session();
         return 0;
     }
     captured = 0, loudest = 0;
-    if (starts++ < 8) nx2_log("[mic] audin: \"%s\" capturing, %u Hz, %u channels\n", out_name, (u64)out.sample_rate, (u64)out.channel_count);
+    if (starts++ < 8) nx2_log("[mic] audin: \"%s\" capturing, %u Hz, %u channels\n", out_name, (u64)ring.rate, (u64)in_channels);
     return 1;
 }
 static void stop_and_close(void) {
     serviceDispatch(&input, 2);
-    if (event) svcCloseHandle(event), event = 0;
-    serviceClose(&input);
+    close_session();
     if (starts <= 8)
         nx2_log("[mic] audin: stopped after %u frames (%u ms), the loudest %u of 32768\n", captured, ring.rate ? captured * 1000 / ring.rate : 0,
                 loudest);
@@ -451,9 +485,21 @@ static void capture(void *arg) {
     nx2_log("[mic] <folder>/mic: the console's microphone \"%s\" (audin:u) is given to the game; it runs only while the game has a stream started\n", device);
     __atomic_store_n(&mic_ready, 1, __ATOMIC_RELEASE);
     for (;;) {
-        const int want = __atomic_load_n(&wanted, __ATOMIC_ACQUIRE) > 0;
+        if (__atomic_load_n(&give_asked, __ATOMIC_ACQUIRE) == 1) {  // (a stream with an event: a copy of audin's for the game)
+            Handle copy = 0;
+            Result r = 0xA99;
+            if (opened || open_session()) r = serviceDispatch(&input, 4, .out_handle_attrs = {SfOutHandleAttr_HipcCopy}, .out_handles = &copy);
+            if (R_FAILED(r)) copy = 0;
+            give_rc = (u32)r, give_handle = copy;
+            u32 asked = 1;
+            if (!__atomic_compare_exchange_n(&give_asked, &asked, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) && copy)
+                svcCloseHandle(copy), give_handle = 0;  // (the game's thread gave up waiting)
+        }
+        const int keep = __atomic_load_n(&sticky, __ATOMIC_ACQUIRE);
+        const int want = keep || __atomic_load_n(&wanted, __ATOMIC_ACQUIRE) > 0;
         if (!want) {
             if (running) stop_and_close(), running = 0;
+            else if (opened) close_session();
             svcSleepThread(20000000ull);
             continue;
         }
@@ -462,14 +508,13 @@ static void capture(void *arg) {
             if (!running) svcSleepThread(1000000000ull);  // (a failed start: tried again in a second)
             continue;
         }
-        if (R_FAILED(svcWaitSynchronizationSingle(event, 20000000ull))) continue;
-        svcResetSignal(event);
-        drain();
-        for (u32 k = 0; k < POOL; k++) {  // (the form with an event: the game's event, once the stream holds its frames)
-            mic_stream *m = &pool[k];
-            const Handle w = __atomic_load_n(&m->signal, __ATOMIC_ACQUIRE);
-            if (w && filled_of(m) >= m->threshold) svcSignalEvent(w);
+        if (keep) {
+            svcSleepThread(10000000ull);  // (the event is the game's too: not waited on here, nor cleared)
+        } else {
+            if (R_FAILED(svcWaitSynchronizationSingle(event, 20000000ull))) continue;
+            svcResetSignal(event);
         }
+        drain();
     }
 }
 
