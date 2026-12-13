@@ -28,9 +28,10 @@
 // its event a copy of audin's own: IAudioIn's command 4 gives a new copy of its buffer event's readable handle each time it is
 // asked, and audin signals it each time a piece of sound comes back (some 43 ms). The capture thread asks for it (no requests on
 // the game's threads), the game's thread attaches it to the game's event in the SDK's own way (managed, auto clear); closed, the
-// game's event is destroyed as the SDK does (and the copy with it). From the first such stream on, the capture thread keeps audin
-// open and capturing (the copy stays one of a live event), and no longer waits on the event itself: it takes what came back every
-// 10 ms, so the game's clearing of the event takes nothing from it. Welcome Tour's SDK (20.5) keeps the same offsets as Ocarina
+// game's event is destroyed as the SDK does (and the copy with it). While such a stream is open, the capture thread keeps audin
+// open and capturing (the copy stays one of a live event), and doesn't wait on the event itself: it takes what came back every
+// 10 ms, so the game's clearing of the event takes nothing from it. Once the last of them is closed (the game's copy destroyed
+// with its event), audin is stopped and closed again as before, when no stream is started. Welcome Tour's SDK (20.5) keeps the same offsets as Ocarina
 // of Time's (22.2): state +0x110, format +0x114 (GetInputStreamFormat gives a pointer to it), capacity +0x120.
 #ifdef __SWITCH2__
 #include <switch.h>
@@ -235,7 +236,7 @@ static u32 in_open(in_stream *s, void *work, u64 work_size, const char *name, co
     open_ours(s, name, format, frames, &rc);
     return rc;
 }
-static u32 sticky;         // a stream with an event was opened: audin stays open and capturing from then on
+static u32 sticky;         // streams with an event open: while there is one, audin stays open and capturing
 static u32 give_asked;     // 0 nothing asked, 1 asked of the capture thread, 2 answered (give_handle: the copy, or 0)
 static Handle give_handle;
 static u32 give_rc;
@@ -256,10 +257,11 @@ static u32 in_open_event(in_stream *s, void *event, void *work, u64 work_size, c
     u32 rc = 0;
     mic_stream *m = open_ours(s, name, format, frames, &rc);
     if (!m || !event) return rc;
-    __atomic_store_n(&sticky, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&sticky, 1, __ATOMIC_ACQ_REL);
     const Handle h = copy_of_event();
     if (!h) {
         nx2_log("[mic] audin gave no copy of its event (%x): the game's stream with an event is refused\n", (u64)give_rc);
+        __atomic_sub_fetch(&sticky, 1, __ATOMIC_ACQ_REL);
         close_ours(s, m);
         return 0xA99;
     }
@@ -305,7 +307,10 @@ static mic_stream *open_ours(in_stream *s, const char *name, const u32 *format, 
 static void close_ours(in_stream *s, mic_stream *m) {
     if (__atomic_load_n(&m->state, __ATOMIC_RELAXED) == 2) __atomic_sub_fetch(&wanted, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&m->state, 0, __ATOMIC_RELAXED);
-    if (m->event) os_destroy(m->event), m->event = NULL;  // (as the SDK's close: the event, and the readable handle it manages)
+    if (m->event) {
+        os_destroy(m->event), m->event = NULL;  // (as the SDK's close: the event, and the readable handle it manages)
+        __atomic_sub_fetch(&sticky, 1, __ATOMIC_ACQ_REL);  // (the last of them: audin is stopped and closed when no stream is started)
+    }
     s->impl = NULL;
     __atomic_store_n(&m->used, 0, __ATOMIC_RELEASE);
 }
@@ -495,7 +500,7 @@ static void capture(void *arg) {
             if (!__atomic_compare_exchange_n(&give_asked, &asked, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) && copy)
                 svcCloseHandle(copy), give_handle = 0;  // (the game's thread gave up waiting)
         }
-        const int keep = __atomic_load_n(&sticky, __ATOMIC_ACQUIRE);
+        const int keep = __atomic_load_n(&sticky, __ATOMIC_ACQUIRE) > 0;
         const int want = keep || __atomic_load_n(&wanted, __ATOMIC_ACQUIRE) > 0;
         if (!want) {
             if (running) stop_and_close(), running = 0;
