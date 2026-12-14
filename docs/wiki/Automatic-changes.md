@@ -32,13 +32,33 @@ taken back for that.
 Patch files that are **changed** after they were left out are not the ones that failed: the loader notices (it keeps a sum of
 the folder in `patch-off`) and tries the new ones by itself.
 
+## Redistributing memory between heaps
+
+With `allocs` enabled, the loader can try a different split of the same total memory on the
+next launch. It waits for at least 45 heap readings and checks the unresolved request again
+at least 10 readings later. A successful retry seen at a later measurement cancels a pending
+change. A failed OS mapping takes priority over redistribution.
+
+The general rule needs two or more failures in one allocation class, a uniquely identified
+heap and a fixed-size sibling with room to spare. Both must be leaf heaps under the same
+parent. The donor keeps at least half of its measured spare space and a margin for growth.
+The loader skips ambiguous or incomplete measurements. The change goes through the usual
+trial and rollback. See `fit-next.txt` for a proposal and `fit-applied.txt` for the last trial.
+
+Bananza has a different heap layout. For the original 3.2.0 table on a Civ VII host that
+returned 6190 or 6192 MiB, a clean first launch records the budget. The second launch can
+try a measured 6168 MiB profile with a 2060 MiB voxel heap. This works without `allocs`.
+It leaves texture resolution alone and skips existing heap tables and manual memory choices.
+An older, measured 1770 MiB layout has a separate recovery rule for a failed 450 MiB
+allocation. Normal retries of smaller loads do not trigger it.
+
 ## Turning things off by hand
 
 All of these are empty files in the game's folder (`/nx2-flow/<title id>/`):
 
 | File | Effect |
 |---|---|
-| `noauto` | no change is made by rule (no first table, no Unity patches). The fit of a measured table stays on |
+| `noauto` | Disables new first tables, heap redistribution and Unity patches. Fitting after an OS mapping refusal stays on. |
 | `nofit` | no table of heaps is put in place or taken back |
 | `noheaps` | the game's heaps are not measured, so nothing is fitted either |
 | `patch-off` | written by the loader: `exefs_patches` is left out. Delete it to have them tried again |

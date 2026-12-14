@@ -73,12 +73,16 @@ The game loader of this fork (`loader/`) runs a Switch 2 game's NUP inside a Swi
 - **Memory:** the game's code goes in the host's spare code pages (freed by kaiHEN's `.stub` files). The game is told how much memory it really has, and a game whose heaps don't fit gets a memory table. The tables are built from the game's own heap list and measurements on the console, with [nx2-over-civ7](https://github.com/superzeldalink/nx2-over-civ7)'s tools. The loader tries each table and takes it back by itself if the game stops starting.
 - **Services the host lacks:** the loader stands in for the Switch 2 services Civ VII may not use, or passes them on to the Switch 1 ones it may: the microphone through `audin:u`, sound through `audout:u`/`audren:u`.
 - **Switch 1 programs** (`compat`): the console's own Switch 1 support modules are loaded after the game, with workarounds for two GPU memory requests the console refuses there.
+- **Heap balancing** can redistribute memory between eligible heaps after repeated allocation failures with `allocs` enabled. Bananza 3.2.0 can also try a measured 2060 MiB voxel heap on its second launch. See [Automatic changes](docs/wiki/Automatic-changes.md#redistributing-memory-between-heaps) for requirements and rollback.
+- **Automatic HDR** applies to Switch 2 games that query HDR status through a compatible SDK. The loader requests HDR once when the display advertises support and both status checks report SDR. The game still receives the SDK's actual answer. To skip this request, create an empty `/nx2-flow/nohdr` file for all games or `/nx2-flow/<title id>/nohdr` for one game, then relaunch. Switch 1 compatibility mode is unaffected.
 - **Per-game switches** in `/nx2-flow/<title id>/`, such as `texhalf` (smaller textures), `nowait` (logging never makes the game wait) and `mic` (the console's microphone). They're all listed in [Files in a game's folder](docs/wiki/Game-folder-files.md).
 - **Diagnostics:** the game's heaps (`heaps.txt`), a thread recorder, the console's crash report of the last run (`report.txt`), and logs of service messages.
 
 `loader/runtime/lazy.c` is an experiment that gives the game's heap memory only when it is first touched. The retail kernel ends a program at such a fault, so it is off unless a `lazy` file is in the game's folder.
 
-Tested on one console: Switch 2, system 23.0.1, kaiHEN 20261202.1 with this fork's changes, Civ VII as host. GameShare can't work over Civ VII, because Civ VII may not use the streaming service.
+**Console results.** Welcome Tour reported HDR active on a Switch 2 with system 23.0.1, kaiHEN 20261202.1 with this fork's changes and Civ VII as host. The tester also confirmed a visible HDR difference in Ocarina of Time and Tears of the Kingdom. The tester observed 120 Hz with HDR enabled. The loader requests HDR only. Games can request 120 Hz separately.
+
+**GameShare** is unavailable with this host. The console denies the streaming service (`stpl:u`), and selecting local GameShare in Bananza can close the game.
 
 ---
 

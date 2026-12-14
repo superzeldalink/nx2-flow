@@ -1932,6 +1932,11 @@ int nx2_game_open(const char *path) {
         {  // (fit.c, before the folder is read: a table of heaps the last run left is put in it, or one that didn't hold taken back)
             static char named[FS_MAX_PATH + 16];
             snprintf(named, sizeof named, "sdmc:%s", folder);
+            // Know about a manual memory choice before trying a measured starting profile.
+            char memory[16];
+            setting("memory", memory, sizeof memory);
+            const u32 mb = (u32)strtoul(memory, NULL, 10);
+            if (mb >= 2048 && mb <= 12288) nx2_game_cfg_mb = mb;
             nx2_fit_start(named, mods_off);
         }
         if (mods_off) nx2_log("[mods] game.cfg says mods=off: the game's own files alone, and no code of a mod\n");
@@ -2042,14 +2047,11 @@ int nx2_game_open(const char *path) {
         }
     }
     {  // game.cfg's "memory": what the game is told of, in place of what the loader would decide
-        char memory[16];
-        setting("memory", memory, sizeof memory);
-        const u32 mb = (u32)strtoul(memory, NULL, 10);
-        if (mb >= 2048 && mb <= 12288) {
+        if (nx2_game_cfg_mb) {
             // (Told as it is, even past what the console has: a game that only checks the figure at its start, as one Switch 2
             // Edition does, wanting 8895 MB where 8538 were there, starts so. One that then uses all of it can still run out.)
-            nx2_game_mb = mb, nx2_game_room_mb = 64, nx2_game_fixed_mb = 0, nx2_game_cfg_mb = mb, nx2_told_from = 1;
-            nx2_log("[game] game.cfg: the game is told of %u MB\n", (u64)mb);
+            nx2_game_mb = nx2_game_cfg_mb, nx2_game_room_mb = 64, nx2_game_fixed_mb = 0, nx2_told_from = 1;
+            nx2_log("[game] game.cfg: the game is told of %u MB\n", (u64)nx2_game_cfg_mb);
         } else if (got_npdm && !nx2_game_sysres_kb && !sysres_bytes && !nx2_game_apart_mb) {
             // A game whose main.npdm asks for 0 MB of system resource cannot call MapPhysicalMemory outside its heap on the
             // console, so keeping 400 MB of slack outside its heap only starves it (e.g. OOM at startup when it sizes its

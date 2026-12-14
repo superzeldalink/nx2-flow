@@ -24,7 +24,7 @@
 enum { KINDS = 1024, FRAMES = 6, NAMED = 40, LARGE = 1 << 20, SAID = 40 };
 typedef struct {
     u64 size, heap, last, most;  // (the size asked; the heap and the piece of the last one; the largest piece the heap had before the first)
-    u64 zeros;                   // (bytes of pages of nothing but zeros in the last one, at the last check; ~0: not checked)
+    u64 zeros, failed_heap;      // (failed_heap is zero if this kind failed on different heaps)
     u64 from[FRAMES];
     u32 count, failed;
     s32 align;
@@ -77,8 +77,11 @@ void nx2_allocs_noted(u64 heap, u64 size, s32 align, u64 r, u64 most, u64 back, 
     if (k < KINDS) {
         if (r)
             kinds[k].count++, kinds[k].heap = heap, kinds[k].last = r, kinds[k].zeros = ~0ull;
-        else
+        else {
+            if (!kinds[k].failed) kinds[k].failed_heap = heap;
+            if (kinds[k].failed_heap != heap) kinds[k].failed_heap = 0;
             kinds[k].failed++;
+        }
     } else
         missed++;
     const int say = (fresh && (!r || size >= (32u << 20))) && said < SAID;
@@ -94,6 +97,30 @@ void nx2_allocs_noted(u64 heap, u64 size, s32 align, u64 r, u64 most, u64 back, 
             nx2_log("[alloc] THE GAME'S HEAP \"%s\" COULDN'T GIVE %u KB (alignment %d; its largest free piece was %u KB): asked by %s\n", name, size >> 10,
                     (s64)align, most >> 10, line);
     }
+}
+
+// Only one unresolved large request. A class that ever succeeded can be a normal retry loop.
+// Copy its identity under the same lock as the counters. No game memory is read here.
+int nx2_allocs_miss(Nx2FitMiss *out) {
+    if (!__atomic_load_n(&fails, __ATOMIC_RELAXED)) return 0;
+    u32 spins = 0;
+    while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) nx2_spin_backoff(&spins);
+    const Kind *one = NULL;
+    for (u32 k = 0; !missed && k < nkinds; k++) {
+        const Kind *c = &kinds[k];
+        if (!c->failed || c->size < LARGE) continue;
+        if (one || c->count || !c->failed_heap || !c->most || c->most >= c->size) {
+            one = NULL;
+            break;
+        }
+        one = c;
+    }
+    if (one) {
+        *out = (Nx2FitMiss){one->failed_heap, one->size, one->most, one->failed, {0}};
+        memcpy(out->name, one->name, sizeof out->name);
+    }
+    __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+    return one != NULL;
 }
 
 static u64 taken(u64 heap, u64 size, u64 align, u64 d) {

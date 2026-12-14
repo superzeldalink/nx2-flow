@@ -487,16 +487,25 @@ static void file_write(void) {
 // For fit.c: the heaps as the file has them, in its order; and, once the game has been refused a mapping, the table for the next start.
 static void fit_made(int last) {
     const u64 mapped = __atomic_load_n(&short_mapped, __ATOMIC_ACQUIRE);
-    if (!mapped) return;
+    Nx2FitMiss miss;
+    // A real mapping shortage always takes precedence. Missing or recycled rows also
+    // make it impossible to rule out a second heap with the same name.
+    if (mapped || rows_missed || rows_reused || looks_torn || !nx2_allocs_miss(&miss)) {
+        nx2_fit_cancel_balance();
+        if (!mapped) return;
+    }
     static Nx2FitHeap m[HEAPS];
     static u32 order[HEAPS];
-    const u32 n = ordered(order);
+    const u32 n = mapped ? ordered(order) : nheaps;
     for (u32 i = 0; i < n; i++) {
-        const Heap *h = &heaps[order[i]];
+        const Heap *h = &heaps[mapped ? order[i] : i];
         m[i] = (Nx2FitHeap){h->at, h->parent, h->size, h->looks ? h->hole_least : 0, h->checks ? h->fresh_least : 0, h->exp, h->looks, h->checks, h->gone, h->seen, h->name};
     }
-    nx2_fit_propose(m, n, looks_torn, looks_done, (u32)(armTicksToNs(armGetSystemTick() - started) / 1000000000ull), mapped, nx2_game_apart_mb, nx2_told_mb,
-                    nx2_told_from, last);
+    const u32 elapsed = (u32)(armTicksToNs(armGetSystemTick() - started) / 1000000000ull);
+    if (mapped)
+        nx2_fit_propose(m, n, looks_torn, looks_done, elapsed, mapped, nx2_game_apart_mb, nx2_told_mb, nx2_told_from, last);
+    else
+        nx2_fit_balance(m, n, &miss, looks_done, elapsed);
 }
 
 // The table as it stands, in the log. Nothing of the game's is read here: it may be said from a thread of the game's.

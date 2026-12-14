@@ -57,6 +57,14 @@ typedef struct {
     u32 exp, looks, checks, gone, seen;
     const char *name;
 } Nx2FitHeap;
+typedef struct {
+    u64 heap, size, most;
+    u32 failed;
+    char name[40];
+} Nx2FitMiss;
+int nx2_allocs_miss(Nx2FitMiss *out);
+void nx2_fit_balance(const Nx2FitHeap *m, u32 n, const Nx2FitMiss *miss, u32 looks, u32 seconds);
+void nx2_fit_cancel_balance(void);
 int nx2_fit_table(const u8 *byml, u64 size, u8 *out, const Nx2FitHeap *m, u32 n, u32 torn, u32 looks, u32 told, s64 take, u32 *told_new, u32 *there,
                   u32 *taken, char *said, u32 said_room);
 u32 nx2_fit_packed(const u8 *d, u32 size, u8 *out);
@@ -192,6 +200,7 @@ u8 *nx2_texhalf_file(u8 *file, u32 smallest);  // a texture file before its relo
 
 // gl2.c (Switch 2): the game's imports that go to the host's OpenGL, or nowhere, in place of the SDK's graphics driver
 void *nx2_override(const char *name);  // what an import of this name is bound to, or null: the modules' own
+void *nx2_hdr_override(const char *name);    // hdr.c: a Switch 2 game's QueryDisplayHdrStatus
 void *nx2_mic_override(const char *name);    // mic.c: the game's microphone streams, null-safe
 void *nx2_audio_override(const char *name);  // audio2.c: the same for the game's sound
 void *nx2_nvn_override(const char *name);    // nvn2.c: the same for a game that draws with NVN

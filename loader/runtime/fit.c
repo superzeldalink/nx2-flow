@@ -16,6 +16,7 @@
 // let it try again). If it ends itself after a refused mapping, it is short of the same thing as before and no worse off: the
 // table has held, and what that run measured is fitted next. A table that held is the ground for the next fit.
 // A table or a figure changed by hand while one is on trial ends the trial: nothing is taken back over what was put there by hand.
+// With allocation measurements, an unsatisfied request inside a heap can instead move memory between heaps at the same total.
 // <folder>/nofit: none of this. <folder>/noheaps: nothing is measured, so nothing is fitted either.
 #include <dirent.h>
 #include <stdarg.h>
@@ -268,6 +269,7 @@ static u32 state_put_size, state_put_told;                                // (th
 static u64 state_put_sum;
 static u32 last_told_said;
 static u64 last_written;  // (the sum of the table last written for the next start: written again only when it changes, or at the end)
+static int can_balance, balance_pending;
 static char state_name[NAME_MOST];  // (the fitted table on trial: its file's name)
 
 static u64 sum_of(const u8 *d, u64 n) {  // (FNV-1a)
@@ -395,7 +397,31 @@ static u32 key_number(const char *text, const char *key) {  // ("key=123" on a l
         if (!strncmp(c, key, len) && c[len] == '=') return (u32)strtoul(c + len + 1, NULL, 10);
     return 0;
 }
-static void own_table(int off) {
+static Row *fixed_row(const char *name);
+// Bananza takes the entire amount reported to it. It never writes heap-first, so the
+// mapping rule cannot start it. Reproduce the measured p-8 table only for its exact
+// original layout and the two observed Civ VII budgets. No texture file is changed.
+static int bananza_start(u8 *byml, u32 size, char *said, u32 room) {
+    static const struct { const char *name; u32 mb; } sizes[] = {
+        {"Font", 25}, {"GSys", 241}, {"LocalizeResource", 31}, {"PlayerResource", 330},
+        {"SequenceResource", 10}, {"StationedLayoutResource", 280}, {"StationedResource", 340},
+        {"StationedResourceTexture", 450}, {"SubScene", 2060}, {"VoxelSystem", 60},
+    };
+    if (!table_read(byml, size)) return 0;
+    u32 used = 0;
+    for (u32 i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        const Row *r = fixed_row(sizes[i].name);
+        const u32 v = sizes[i].mb * 1024;
+        if (!r || r->kb <= v) return 0;
+        for (u32 j = 0; j < 4; j++) byml[r->size_at + j] = (u8)(v >> (8 * j));
+        const int len = snprintf(said + used, room - used, "# %s: %lld KB -> %u KB\n", r->name, (long long)r->kb, v);
+        if (len < 0 || (u32)len >= room - used) return 0;
+        used += (u32)len;
+    }
+    return sum_of(byml, size) == 0x9b6c8a0867714b14ull;
+}
+
+static void own_table(int off, int *profile) {
     static u8 byml[TABLE_MOST], out[TABLE_MOST], zs[TABLE_MOST + 64];
     static char text[4096], said[1500];
     char name[NAME_MOST], path[420];
@@ -416,6 +442,18 @@ static void own_table(int off) {
     text[n] = 0;
     const s64 told_last = key_number(text, "mb"), given = key_number(text, "given");
     const int automatic = strstr(text, "from=automatic") != NULL;
+    if (automatic && nx2_game_title_id == 0x040074a01bf12000ull && !strcmp(nx2_game_display_version, "3.2.0") &&
+        !nx2_game_cfg_mb && !there_is(nx2_file("told-learned")) && (given == 6190 || given == 6192) && told_last == given - 64 &&
+        size == 2744 && sum == 0x8530a053453d4548ull && !strcmp(name, "Product.Nin_Ounce_NVN2.HeapDef.byml.zs")) {
+        if (!bananza_start(byml, size, said, sizeof said)) return;
+        const u32 zn = nx2_fit_packed(byml, size, zs);
+        const int len = snprintf(text, sizeof text, "nx2-flow fit 1\ntable %s\ntold 6168\nzs %u %llx\nover 0 0 0\ntold-was %u 0\n"
+                                 "looks 100 seconds 0\ntook 0 of 0\nshort 0 apart 0\nrule bananza\n%s",
+                                 name, zn, (unsigned long long)sum_of(zs, zn), (u32)told_last, said);
+        if (len > 0 && (size_t)len < sizeof text && file_write(nx2_file("fit-next.zs"), zs, zn) &&
+            file_write(nx2_file("fit-next.txt"), (const u8 *)text, (u32)len)) *profile = 1;
+        return;
+    }
     n = file_read(nx2_file("heap-first"), (u8 *)text, 31);
     if (n <= 0) return;
     text[n] = 0;
@@ -497,6 +535,7 @@ void nx2_fit_start(const char *folder, int off) {
         nx2_log("[fit] <folder>/nofit is there: no table of heaps is put in place or taken back here\n");
         return;
     }
+    can_balance = !off && !there_is(nx2_file("noauto")) && !there_is(nx2_file("noheaps")) && there_is(nx2_file("allocs"));
     s64 n = file_read(nx2_file("fit-state.txt"), (u8 *)text, sizeof text - 1);
     name[0] = 0;
     if (n > 0) {
@@ -547,7 +586,7 @@ void nx2_fit_start(const char *folder, int off) {
                          : "and the table before it couldn't be put back (fit-before.zs can't be read or written): left as it is");
             if (back) state_is = 3, state_write(name);
             if (back)
-                nx2_notice("The smaller table of heaps that was on trial for this game (%s) was taken back: %s. The table that was there before it is in "
+                nx2_notice("The table of heaps that was on trial for this game (%s) was taken back: %s. The table that was there before it is in "
                            "place again, and what the game is told of with it. No table is fitted for this game again until you ask for it: nx2-flow menu > "
                            "the game's options > Advanced > Automatic changes > X, or delete fit-state.txt in the game's folder.", name,
                            died ? "the game ended itself at its start with it, with no mapping refused (a heap too small for the game)"
@@ -564,7 +603,8 @@ void nx2_fit_start(const char *folder, int off) {
         return;
     }
     remove(nx2_file("fit-died"));
-    own_table(off);  // (the first table by rule, when nothing was fitted yet: written as a run's would be, and taken below)
+    int profile = 0;
+    own_table(off, &profile);
     n = file_read(nx2_file("fit-next.txt"), (u8 *)text, sizeof text - 1);
     if (n <= 0) {
         remove(nx2_file("fit-next.zs"));
@@ -592,11 +632,16 @@ void nx2_fit_start(const char *folder, int off) {
         !(v = line_of(next, "zs")) || sscanf(v, "%llu %llx", &zs_size, &zs_sum) != 2 || !(v = line_of(next, "over")) ||
         sscanf(v, "%u %llu %llx", &was_over, &was_size, &was_sum) != 3 || !(v = line_of(next, "told-was")) || sscanf(v, "%u %u", &told_was, &told_from) != 2 ||
         !(v = line_of(next, "looks")) || sscanf(v, "%u", &looks) != 1 || zn <= 0 || (unsigned long long)zn != zs_size || sum_of(zs, (u64)zn) != zs_sum ||
-        told < 512 || told > told_was) {  // (the same figure: a table made on a PC that moves memory between heaps. 2026-12-10: one was refused here)
+        told < 512 || (told > told_was && !(profile && told == 6168))) {  // only the profile just measured and written above may use the slack
         nx2_log("[fit] the table of heaps the last run left doesn't hold together (fit-next.txt, fit-next.zs): not put in place\n");
         return;
     }
     if ((v = line_of(next, "took"))) sscanf(v, "%u of %u", &took, &of);
+    const int balance = line_of(next, "balance") != NULL;
+    if (balance && (!can_balance || told != told_was)) {
+        nx2_log("[fit] heap redistribution disabled or the memory total changed, skipping the proposal\n");
+        return;
+    }
     // still what was measured? the table in the mods folder (or none there), and the figure in <folder>/told (or none)
     mods_table(path, sizeof path, name);
     const s64 bn = file_read(path, before, sizeof before);
@@ -612,7 +657,7 @@ void nx2_fit_start(const char *folder, int off) {
     }
     if (bn <= 0) remove(nx2_file("fit-before.zs"));
     state_is = 1, applied_n++, state_looks = looks, state_tries = 0, state_told_before = told_now, state_table_before = bn > 0;
-    state_put_size = (u32)zn, state_put_sum = zs_sum, state_put_told = told;
+    state_put_size = (u32)zn, state_put_sum = zs_sum, state_put_told = balance ? told_now : told;
     state_write(name);
     folders_made(path);
     if (!file_write(path, zs, (u32)zn)) {
@@ -622,12 +667,20 @@ void nx2_fit_start(const char *folder, int off) {
         else remove(nx2_file("fit-state.txt"));
         return;
     }
-    told_write(told);
+    if (!balance) told_write(told);
     file_write(nx2_file("fit-applied.txt"), (const u8 *)next, (u32)strlen(next));
     snprintf(state_name, sizeof state_name, "%s", name);
     trying = 1, held_at = looks + 20 < 180 ? looks + 20 : 180;
     const int by_rule = line_of(next, "rule") != NULL;
-    if (by_rule)
+    if (profile) {
+        nx2_log("[fit] trying the Bananza 3.2.0 heap table for a 6168 MB heap, on trial for %u looks\n", (u64)held_at);
+        nx2_notice("Trying the measured Bananza heap sizes with a 6168 MB game heap. Texture resolution stays unchanged. "
+                   "The previous settings will return if startup fails.");
+    } else if (balance) {
+        nx2_log("[fit] trying a redistribution between heaps in %s, total unchanged at %u MB, on trial for %u looks\n", path, (u64)told, (u64)held_at);
+        nx2_notice("The game could not satisfy a large heap request. Trying a different split of the same %u MB. "
+                   "The previous table will return if startup fails. See fit-applied.txt for the changes.", told);
+    } else if (by_rule)
         nx2_log("[fit] the first table of heaps, made by rule, is put in place (%s, %u bytes): its heaps lose %u MB, and the game is told of %u MB in place of "
                 "%u MB. On trial: if the game ends itself before %u s, the next start takes it back\n", path, (u64)zn, (u64)took, (u64)told, (u64)told_was,
                 (u64)held_at);
@@ -635,7 +688,7 @@ void nx2_fit_start(const char *folder, int off) {
     nx2_log("[fit] a table of heaps that fits is put in place (%s, %u bytes): the last run was short of memory after %u s; the heaps lose %u MB of the %u MB they "
             "could, each the same part, and the game is told of %u MB in place of %u MB. On trial: if the game ends itself before %u s, the next start puts "
             "the table before back\n", path, (u64)zn, (u64)looks, (u64)took, (u64)of, (u64)told, (u64)told_was, (u64)held_at);
-    nx2_notice("A smaller table of heaps was put in place for this game (%s: its heaps lose %u MB, and the game is told of %u MB in place of %u MB), %s. It is "
+    if (!balance && !profile) nx2_notice("A smaller table of heaps was put in place for this game (%s: its heaps lose %u MB, and the game is told of %u MB in place of %u MB), %s. It is "
                "on trial: if the game ends itself at its start with it, the next start takes it back by itself. To have no table made here: put an empty "
                "file named nofit in the game's folder.", name, took, told, told_was,
                by_rule ? "by rule, because this process has less memory than the console the game's own table was made for"
@@ -673,31 +726,192 @@ int nx2_fit_table_known(char *name, u32 room, u32 *size, u64 *sum) {
     return 1;
 }
 
+// The heap reader calls this on its own thread. Recheck the proposal at every measurement:
+// a late successful retry, vanished heap or lower watermark can invalidate it before the next start.
+static u32 first_miss;
+void nx2_fit_cancel_balance(void) {
+    first_miss = 0;
+    if (!balance_pending) return;
+    remove(nx2_file("fit-next.txt"));
+    remove(nx2_file("fit-next.zs"));
+    last_written = 0;
+    balance_pending = 0;
+}
+
+static Row *fixed_row(const char *name) {
+    for (u32 k = 0; k < nrows; k++)
+        if (rows[k].has_size && rows[k].kb > 0 && !strcmp(rows[k].name, name)) return rows + k;
+    return NULL;
+}
+
+static const Nx2FitHeap *unique_heap(const Nx2FitHeap *m, u32 n, const char *name) {
+    const Nx2FitHeap *found = NULL;
+    for (u32 i = 0; i < n; i++) {
+        if (strcmp(m[i].name, name)) continue;
+        if (found || m[i].gone) return NULL;
+        found = m + i;
+    }
+    return found;
+}
+
+static u64 spare_bytes(const Nx2FitHeap *h, u32 looks) {
+    if (!h || !h->exp || h->checks < 2 || h->looks != h->seen || h->seen < looks - looks / 10 ||
+        h->fresh > h->size || h->hole > h->size) return 0;
+    return h->fresh < h->hole ? h->fresh : h->hole;
+}
+
+// Generic case: transfer whole MiB between fixed, leaf siblings. Require a repeated miss
+// and one donor that can cover it while keeping half its spare and the normal usage margin.
+static int move_siblings(const Nx2FitHeap *m, u32 n, const Nx2FitHeap *to, const Nx2FitMiss *miss, u32 looks) {
+    Row *target = fixed_row(to->name);
+    if (miss->failed < 2 || !target || !target->parent[0] || !to->parent || to->size != (u64)target->kb * 1024 ||
+        miss->size > to->size || to->seen < looks - looks / 10 || to->looks != to->seen) return 0;
+    const Nx2FitHeap *parent = unique_heap(m, n, target->parent);
+    if (!parent || parent->at != to->parent) return 0;
+    for (u32 i = 0; i < n; i++) if (m[i].parent == to->at) return 0;
+    for (u32 i = 0; i < nrows; i++) if (!strcmp(rows[i].parent, target->name)) return 0;
+    // Round up the measured shortfall and allow a further MiB for padding.
+    const u64 need = (((miss->size - miss->most + 0xfffff) >> 20) + 1) << 20;
+    if (need > to->size / 4 || target->kb + (s64)(need >> 10) > 0x7fffffff) return 0;
+    Row *best = NULL;
+    u64 most = 0;
+    for (u32 k = 0; k < nrows; k++) {
+        Row *r = rows + k;
+        if (r == target || r->kb <= 0 || strcmp(r->parent, target->parent)) continue;
+        const Nx2FitHeap *from = unique_heap(m, n, r->name);
+        const u64 spare = spare_bytes(from, looks);
+        if (spare <= most || spare / 2 < need || from->parent != to->parent || from->at == to->at ||
+            from->size != (u64)r->kb * 1024 || need > from->size / 4 || spare - need < (u64)margin(from->size - spare)) continue;
+        int child = 0;
+        for (u32 i = 0; i < nrows && !child; i++) child = !strcmp(rows[i].parent, r->name);
+        for (u32 i = 0; i < n && !child; i++) child = m[i].parent == from->at;
+        if (!child) best = r, most = spare;
+    }
+    if (!best) return 0;
+    best->new_kb -= need >> 10;
+    target->new_kb += need >> 10;
+    return 1;
+}
+
+// Bananza's voxel heap is called SubScene in the table. Its parent is a frame heap
+// inside the auto-sized Sequence. Only the measured 1770 MiB layout is understood.
+// h-5 / h-6 missed the 450 MiB block. h-7 covered just that block and starved the
+// following loads. h-8 also left 642 MiB for the scene's other allocations plus 20 MiB.
+static int move_voxel(const Nx2FitHeap *m, u32 n, const Nx2FitHeap *to, const Nx2FitMiss *miss, u32 looks) {
+    if (nx2_told_mb != 6168 || sum_of(table_now, table_size) != 0x318ed53b26ef52dcULL ||
+        strcmp(to->name, "VoxelSceneHeap") || to->size != (1770ull << 20) || miss->size != (450ull << 20) ||
+        miss->most < (414ull << 20) || to->looks < 30) return 0;
+    const Nx2FitHeap *scene = NULL;
+    for (u32 i = 0; i < n; i++) if (m[i].at == to->parent && !m[i].gone && !strcmp(m[i].name, "SceneHeap")) scene = m + i;
+    const Nx2FitHeap *sequence = unique_heap(m, n, "SequenceHeap"), *stationed = unique_heap(m, n, "StationedHeap");
+    if (!scene || !sequence || !stationed || scene->parent != sequence->at || sequence->parent != stationed->at ||
+        scene->size < ((1770ull + 50 + 642 + 20) << 20)) return 0;
+    static const struct {
+        const char *row, *heap, *pool;
+        u32 cut, keep;
+    } donors[] = {
+        {"GSys", "GSys", NULL, 15, 15},
+        {"Font", "FontHeap", NULL, 5, 6},
+        {"PlayerResource", "PlayerResourceHeap", "ForPlayerResourceHeap", 10, 37},
+        {"SequenceResource", "SequenceHeapResource", "ForSequenceResource", 20, 8},
+        {"VoxelSystem", "VoxelSystemHeap", "VoxelSystemDataHeap", 20, 18},
+    };
+    Row *target = fixed_row("SubScene");
+    if (!target) return 0;
+    target->new_kb += 50 * 1024;  // Existing space in Scene. Each cut below grows the auto-sized Sequence by the same amount.
+    for (u32 k = 0; k < sizeof donors / sizeof donors[0]; k++) {
+        Row *r = fixed_row(donors[k].row);
+        const Nx2FitHeap *h = unique_heap(m, n, donors[k].heap);
+        if (!r || !h || h->parent != stationed->at || h->size != (u64)r->kb * 1024) return 0;
+        const Nx2FitHeap *pool = donors[k].pool ? unique_heap(m, n, donors[k].pool) : h;
+        if (!pool || (pool != h && pool->parent != h->at) ||
+            (spare_bytes(pool, looks) >> 20) < donors[k].cut + donors[k].keep) return 0;
+        r->new_kb -= donors[k].cut * 1024;
+        target->new_kb += donors[k].cut * 1024;
+    }
+    return 1;
+}
+
+static int balance_table(const Nx2FitHeap *m, u32 n, const Nx2FitMiss *miss, u32 looks) {
+    if (!can_balance || state_is == 3 || (trying && !held) || !table_size || !mods[0] || nx2_told_mb < 512 ||
+        !miss->heap || !miss->failed || !miss->name[0] || !miss->most || miss->most >= miss->size ||
+        miss->size < (1u << 20) || !table_read(table_now, table_size)) return 0;
+    const Nx2FitHeap *to = unique_heap(m, n, miss->name);
+    if (!to || to->at != miss->heap || !to->exp || !to->checks) return 0;
+    for (u32 k = 0; k < nrows; k++) rows[k].new_kb = rows[k].kb;
+    return nx2_game_title_id == 0x040074a01bf12000ull ? move_voxel(m, n, to, miss, looks) : move_siblings(m, n, to, miss, looks);
+}
+
+static u8 fitted[TABLE_MOST];
+static char changes[6000];
+
+// Both types of proposal go through the same size, checksum, manual-edit and rollback checks at startup.
+static int save_fit(u32 told, u32 told_from, u32 told_new, u32 looks, u32 seconds, u32 taken, u32 there, u64 mapped, u32 apart, int last) {
+    static u8 zs[TABLE_MOST + 64];
+    static char text[7000];
+    const u32 zn = nx2_fit_packed(fitted, table_size, zs);
+    const u64 hash = sum_of(zs, zn), sum = hash ^ told_new;
+    if (!last && sum == last_written) return 0;
+    const int len = snprintf(text, sizeof text, "nx2-flow fit 1\ntable %s\ntold %u\nzs %u %llx\nover %u %u %llx\ntold-was %u %u\nlooks %u seconds %u\n"
+                             "took %u of %u\nshort %llu apart %u\n%s", table_name, told_new, zn, (unsigned long long)hash, over_is, over_size,
+                             (unsigned long long)over_sum, told, told_from, looks, seconds, taken, there, (unsigned long long)mapped, apart, changes);
+    if (len < 0 || (size_t)len >= sizeof text) return 0;
+    remove(nx2_file("fit-next.txt"));  // The text commits the pair. Write it last.
+    last_written = 0;
+    if (!file_write(nx2_file("fit-next.zs"), zs, zn) || !file_write(nx2_file("fit-next.txt"), (const u8 *)text, (u32)len)) return 0;
+    last_written = sum;
+    return 1;
+}
+
+void nx2_fit_balance(const Nx2FitHeap *m, u32 n, const Nx2FitMiss *miss, u32 looks, u32 seconds) {
+    if (!can_balance) return;
+    if (!first_miss) first_miss = looks;
+    if (looks < 45 || looks - first_miss < 10) return;
+    if (!balance_table(m, n, miss, looks)) {
+        nx2_fit_cancel_balance();
+        return;
+    }
+    memcpy(fitted, table_now, table_size);
+    int len = snprintf(changes, sizeof changes, "balance 1\n# %s requested %llu KB, largest block %llu KB, %u refusals\n",
+                       miss->name, (unsigned long long)(miss->size >> 10), (unsigned long long)(miss->most >> 10), miss->failed);
+    for (u32 k = 0; k < nrows; k++) {
+        Row *r = rows + k;
+        if (r->new_kb == r->kb) continue;
+        if (len < 0 || (size_t)len >= sizeof changes || !r->has_size || r->new_kb <= 0 || r->new_kb > 0x7fffffff) {
+            nx2_fit_cancel_balance();
+            return;
+        }
+        const u32 v = (u32)r->new_kb;
+        for (u32 j = 0; j < 4; j++) fitted[r->size_at + j] = (u8)(v >> (8 * j));
+        int wrote = snprintf(changes + len, sizeof changes - len, "# %s: %lld KB -> %u KB\n", r->name, (long long)r->kb, v);
+        if (wrote < 0 || (size_t)wrote >= sizeof changes - len) {
+            nx2_fit_cancel_balance();
+            return;
+        }
+        len += wrote;
+    }
+    if (save_fit(nx2_told_mb, nx2_told_from, nx2_told_mb, looks, seconds, 0, 0, 0, nx2_game_apart_mb, 0)) {
+        balance_pending = 1;
+        nx2_log("[fit] %s couldn't allocate %u KB. A new split of the same %u MB is ready for the next launch (fit-next.txt)\n",
+                miss->name, miss->size >> 10, (u64)nx2_told_mb);
+    }
+}
+
 // From the first refused mapping on, with each writing of the measurement (heaps.c's thread): the table for the next start.
 // `mapped`: bytes the game had mapped beside its heap when it was first refused; `apart`: MB its table keeps apart for them.
 // `last`: the game is ending (written whatever it says; otherwise only a table that differs from the one written before is).
 void nx2_fit_propose(const Nx2FitHeap *m, u32 n, u32 torn, u32 looks, u32 seconds, u64 mapped, u32 apart, u32 told, u32 told_from, int last) {
-    static u8 out[TABLE_MOST], zs[TABLE_MOST + 64];
-    static char said[6000], text[7000];
     if (!table_size || !mapped || !apart || !mods[0]) return;
     const s64 short_of = (s64)apart - (s64)(mapped >> 20);
     const s64 take = (short_of > 0 ? short_of : 0) + 64;
     u32 told_new = 0, there = 0, taken = 0;
-    if (!nx2_fit_table(table_now, table_size, out, m, n, torn, looks, told, take, &told_new, &there, &taken, said, sizeof said) || told_new >= told) {
+    if (!nx2_fit_table(table_now, table_size, fitted, m, n, torn, looks, told, take, &told_new, &there, &taken, changes, sizeof changes) || told_new >= told) {
         if (last_told_said != ~0u) nx2_log("[fit] the game ran short of memory, and nothing can be taken from its heaps by what was measured so far (%u looks)\n", (u64)looks);
         last_told_said = ~0u, last_written = 0;
         remove(nx2_file("fit-next.txt"));
         return;
     }
-    const u32 zn = nx2_fit_packed(out, table_size, zs);
-    const u64 sum = sum_of(zs, zn) ^ told_new;
-    if (!last && sum == last_written) return;  // (the card is the game's as well: nothing is written that is there already)
-    const int len = snprintf(text, sizeof text, "nx2-flow fit 1\ntable %s\ntold %u\nzs %u %llx\nover %u %u %llx\ntold-was %u %u\nlooks %u seconds %u\n"
-                             "took %u of %u\nshort %llu apart %u\n%s", table_name, told_new, zn, (unsigned long long)sum_of(zs, zn), over_is, over_size,
-                             (unsigned long long)over_sum, told, told_from, looks, seconds, taken, there, (unsigned long long)mapped, apart, said);
-    remove(nx2_file("fit-next.txt"));  // (the text is the table's word that it is whole: gone first, written last)
-    if (!file_write(nx2_file("fit-next.zs"), zs, zn) || !file_write(nx2_file("fit-next.txt"), (const u8 *)text, (u32)len)) return;
-    last_written = sum;
+    if (!save_fit(told, told_from, told_new, looks, seconds, taken, there, mapped, apart, last)) return;
     if (told_new != last_told_said)
         nx2_log("[fit] for the next start (<folder>/fit-next.zs): the game was short of %u MB of mappings beside its heap; its heaps could lose %u MB by what was "
                 "measured in %u looks, and lose %u MB; told %u MB in place of %u MB\n", (u64)(short_of > 0 ? short_of : 0), (u64)there, (u64)looks, (u64)taken,

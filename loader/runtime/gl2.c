@@ -797,7 +797,13 @@ void *nx2_override(const char *name) {
                             !strcmp(name, "_ZN2nn2vi39SetLayerNextHdrToSdrToneMappingMetadataEPNS0_5LayerENS0_14HdrToneMappingE")))
             return nothing_ok;
         if ((tries & 16) && !strcmp(name, "_ZN2nn5audio18StartAudioRendererENS0_19AudioRendererHandleE")) return nothing_ok;
-        if ((tries & 8) && !strcmp(name, "_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE")) return hdr_none;
+        if (!strcmp(name, "_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE")) {
+            if (tries & 8) return hdr_none;
+#ifdef NX2_LOADER
+            void *hdr = nx2_hdr_override(name);
+            if (hdr) return hdr;
+#endif
+        }
     }
 #endif
     if (!strcmp(name, "_ZN2nn2os15InitializeMutexEPNS0_9MutexTypeEbi")) {

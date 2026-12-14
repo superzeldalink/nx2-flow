@@ -14,9 +14,10 @@ list of tested games, are in [nx2-over-civ7](https://github.com/superzeldalink/n
 |---|---|
 | `texhalf` | A Switch 2 game's 2D textures of 512 pixels or more on both sides lose their largest level as the game loads them. That saves memory, at lower texture detail. Used for Ocarina of Time; it looked bad in Donkey Kong Bananza. |
 | `nowait` | The game's threads never wait for log lines to reach the card. This fixes stutter caused by logging, but the last lines before a crash may be lost. |
+| `nohdr` | Skip the loader's automatic HDR request for this game. Place the file at `/nx2-flow/nohdr` to apply it to all games. Delete it and relaunch to restore automatic requests. This leaves the game's own display settings intact. |
 | `mic` | The game gets the console's microphone through the Switch 1 audio input service (`audin:u`), which the host title is allowed to use. Without it, a game is told there is no microphone. Tried with Ocarina of Time (humming). |
 | `compat` | For a Switch 1 program: the console's own Switch 1 support modules are loaded after the game, as the console does for a Switch 1 game. They must be in `/nx2-flow/compat/` (`compat0.nso.zst`, `compat1.nso.zst`, `compat2.nso.zst`), rebuilt from a dump of your own console's memory; they are Nintendo's code and aren't included. Tried with Metroid Prime 4. |
-| `allocs` | Logs who takes the memory of the game's heaps, and each request a heap couldn't satisfy, to `allocs.txt`. Used to build memory tables. |
+| `allocs` | Logs large allocations and failed requests in `allocs.txt`. With automatic changes enabled, the loader can [redistribute heap memory](Automatic-changes.md#redistributing-memory-between-heaps) on the next start. |
 | `recorder` | Records where each of the game's threads is, 100 times a second, to `recorder.dat`. nx2-over-civ7's `recorder.py` decodes it. Used to find hangs and crashes. |
 | `heapsoften` | `heaps.txt` is written at every look for the first five minutes instead of every 10 to 30 seconds, for a game that crashes early. |
 | `heapsay` | One heap-name prefix per line (8 at most): heaps whose name starts with one of them are logged as they are made, filled and ended. |
