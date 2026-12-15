@@ -891,5 +891,35 @@ int main(int argc, char** argv) {
     own.Shot("93-advanced-automatic");
     own.Press(Key('x'), 30);
     own.Shot("94-advanced-automatic-tried-again");
+    own.Wait();
+    const std::string game_cfg = "/nx2-flow/0400f00000001000/game.cfg";
+    const auto reduction = [](const std::string& path) {
+        return Flow::ReadSettings(path)["texture_reduction"];
+    };
+    own.Press(Key('D'), 10);
+    own.Press(Key('R'), 10);
+    if (reduction(game_cfg) != "on") return 1;
+    own.Press(Key('R'), 10);
+    if (reduction(game_cfg) != "off") return 1;
+    own.Shot("97-advanced-textures");
+    own.Press(Key('x'), 10);
+    if (!reduction(game_cfg).empty()) return 1;
+    own.Press(Key('b'), 2, 10);
+    own.Act("settings", 30);
+    own.ToRow("Texture reduction", 10);
+    own.Press(Key('R'), 10);
+    own.Shot("98-settings-textures");
+    own.Press(Key('b'), 10);
+    if (reduction("/nx2-flow/menu.cfg") != "on") return 1;
+    own.Act("settings", 30);
+    own.ToRow("Texture reduction", 10);
+    own.Press(Key('a'), 10);
+    own.Press(Key('b'), 10);
+    if (reduction("/nx2-flow/menu.cfg") != "off") return 1;
+    own.Act("settings", 30);
+    own.ToRow("Texture reduction", 10);
+    own.Press(Key('R'), 10);
+    own.Press(Key('b'), 10);
+    if (reduction("/nx2-flow/menu.cfg") != "auto") return 1;
     return 0;
 }

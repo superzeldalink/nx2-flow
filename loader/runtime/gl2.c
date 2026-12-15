@@ -783,6 +783,8 @@ void *nx2_override(const char *name) {
     {  // (<folder>/vam: the SDK's address regions, from a pool; vam.c. <folder>/debug: what the game opened and compared; peek.c)
         void *v = nx2_vam_override(name);
         if (v) return v;
+        v = nx2_lend_override(name);  // (<folder>/lend: the game's large address regions, of the spare pages; lend.c)
+        if (v) return v;
         v = nx2_peek_override(name);
         if (v) return v;
         v = nx2_texhalf_override(name);  // (<folder>/texhalf: textures without their largest level; texhalf.c)

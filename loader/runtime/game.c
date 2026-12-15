@@ -429,6 +429,18 @@ static void big_left_of(u64 *all, u64 *largest, int which) {
 static void big_left(u64 *all, u64 *largest) {
     big_left_of(all, largest, 0);
 }
+void nx2_big_spare_left(u64 *all, u64 *largest, u64 *second) {
+    *all = *largest = *second = 0;
+    nx2_spin_lock(&pieces_lock);
+    pieces_begin();
+    for (u32 k = 0; k < npieces; k++)
+        if (!pieces[k].used && pieces[k].spare) {
+            *all += pieces[k].size;
+            if (pieces[k].size > *largest) *second = *largest, *largest = pieces[k].size;
+            else if (pieces[k].size > *second) *second = pieces[k].size;
+        }
+    __atomic_store_n(&pieces_lock, 0, __ATOMIC_RELEASE);
+}
 
 typedef struct {
     const char *module_name;

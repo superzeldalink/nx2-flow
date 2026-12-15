@@ -135,9 +135,10 @@ its slot and the title's own put back.
 | `transfer_queue` | how many such blocks may wait for the card before the network is held back (2 to 64; 8 when absent) |
 | `transfer_rcvbuf_kb` | the receiving socket's own buffer, in KB (64 to 2048; 256 when absent) |
 | `split` | MB: a file the receiver is sent that is larger than this is written in parts of this size (`Name.001`, `Name.002`, ...). Absent: a file is written whole, and in parts of just under 4 GB only where the card can't take it whole |
+| `texture_reduction` | `auto` (default) follows game profiles and existing `texhalf` files. `on` enables runtime reduction for supported textures. `off` disables it even for profiles that rely on it. The game loader reads this at launch. |
 | `game_diagnostics` | `on` (default) or `off`. The setting controls initial visibility on the game loader's watched native NVN path. |
 
-The loader reads only `game_diagnostics` here. In a supported game hold ZL, ZR and both stick clicks on the same controller for two seconds. Release before toggling again. This leaves the next launch setting alone. The game still receives the buttons.
+In a supported game hold ZL, ZR and both stick clicks on the same controller for two seconds. Release before toggling again. This leaves the next launch setting alone. The game still receives the buttons.
 
 The strip shows presents per second, free process memory in MiB, the last reported display mode and the last sampled vibration mode (`HD2` for a mounted Switch 2 device in native mode, `NX` for compatibility or a legacy device). Dashes mean there is no reading yet. The vibration indicator describes SDK state and cannot measure motor strength. LayeredFS launches and `nvnnative` bypass this display.
 
@@ -158,6 +159,7 @@ Written by the menu, read by the loader. A key that is absent or empty means the
 | `save` | the slot of saved data to use: the name of a folder under `saves/` | `save/` (the slot "default") |
 | `memory` | MB the game is told of (2048 to 8992). **Advanced** | decided by the loader |
 | `language` | game loader: the language the game is told to run in, a code as the console's own are (`en-US`, `ja`, `fr`, `de`, `it`, `es`, `ko`, `nl`, `pt`, `ru`, `zh-Hans`, `zh-Hant`, `en-GB`, `fr-CA`, `es-419`, `pt-BR`); `console`: what the console answers (its own language, among those of the title the menu was opened over). The menu: a game's options, "Language" | `en-US` |
+| `texture_reduction` | **Advanced → Texture reduction** sets `on` or `off` for this game. X clears the override. The game loader checks this before the global setting. | inherit `menu.cfg` |
 | `volume` | game loader: a percentage (25 to 800) by which what the game plays is made louder or quieter; above 100 the loudest moments can distort. **Advanced** ("Volume boost") | 100 |
 | `room` | MB the loader keeps for itself while it opens the game (128 to 2048); what the game turns out not to need of it is given back to the game. **Advanced** | 1024 |
 | `modules` | `whole`: no module is merged with another; `merge`: all that may be are. **Advanced**, by hand: the menu has no row for it | merged only when the game needs the places |

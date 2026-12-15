@@ -109,6 +109,7 @@ void *nx2_big_alloc(u64 size, int low);   // whole pages of it (low: from its bo
 void nx2_big_free(void *piece);
 void *nx2_big_alloc_heap(u64 size, int low);  // of the heap's stretch alone: what the loader service maps code from, what a stack is mapped from
 void nx2_big_spare(u64 at, u64 size);         // a stretch of the process's own spare code pages joins the large pieces' memory (spare.c)
+void nx2_big_spare_left(u64 *all, u64 *largest, u64 *second);  // what is free of the spare pages there, and its two largest pieces
 // spare.c: the pages of the process's own code that nothing uses (a Switch title's on a Switch 2), handed over by kaiHEN's loader service
 void nx2_spare_claim(void);              // at the start, before the game is opened
 int nx2_spare_code_want(u64 bytes);      // 1: a module of that size (image, bss, thunks) can be put in place there
@@ -195,6 +196,9 @@ void nx2_heap_pool(u64 mb);  // svc.c: a pool for the game's address regions put
 extern int nx2_vam;
 u64 nx2_vam_init(u64 base, u64 host, u64 mb);  // the pool taken: its bytes, or 0
 void *nx2_vam_override(const char *name);       // the imports it answers, or null
+// lend.c: with <folder>/lend, the spare pages the loader has no use for are the game's large address regions
+void *nx2_lend_override(const char *name);
+int nx2_lend_has(u64 p);  // whether an address is in the pages lent
 // peek.c: with <folder>/debug, the files the game opens and the strings it compares, said when it ends itself
 void *nx2_peek_override(const char *name);
 // texhalf.c: with <folder>/texhalf, textures lose their largest level as the game has them relocated (nn::util's Relocate)

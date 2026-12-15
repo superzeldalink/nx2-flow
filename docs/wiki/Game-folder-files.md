@@ -12,7 +12,8 @@ list of tested games, are in [nx2-over-civ7](https://github.com/superzeldalink/n
 
 | File | What it does |
 |---|---|
-| `texhalf` | A Switch 2 game's 2D textures of 512 pixels or more on both sides lose their largest level as the game loads them. That saves memory, at lower texture detail. Used for Ocarina of Time; it looked bad in Donkey Kong Bananza. |
+| `texhalf` | Enables reduction in Auto. The loader removes the highest resolution level from eligible Switch 2 textures at load time. The default minimum is 512 pixels on both sides. A number in this file sets a different threshold. A `dry` file counts candidates without changing them. `release` after the number (`512 release`) also gives the memory a cut texture file no longer uses back to the process, for games that keep each texture file in memory of its own (works on a console, 2026-12-15). `two=<side>` (`512 release two=1024`) takes two levels off textures of that side and more. Baked light maps (`RBake_...`) are never reduced. |
+| `lend` | The loader's idle spare pages are lent to the game: where it asks its SDK for an address region of 6 MB or more, the region is placed there while room lasts. A number in the file is the most to lend, in MB; empty lends all but 120 MB. Made for Splatoon Raiders, which gets 177 MB this way and plays with it on a console (2026-12-16). |
 | `nowait` | The game's threads never wait for log lines to reach the card. This fixes stutter caused by logging, but the last lines before a crash may be lost. |
 | `nohdr` | Skip the loader's automatic HDR request for this game. Place the file at `/nx2-flow/nohdr` to apply it to all games. Delete it and relaunch to restore automatic requests. This leaves the game's own display settings intact. |
 | `mic` | The game gets the console's microphone through the Switch 1 audio input service (`audin:u`), which the host title is allowed to use. Without it, a game is told there is no microphone. Tried with Ocarina of Time (humming). |
@@ -42,3 +43,19 @@ The language and volume boost chosen in the menu are stored here too, in `game.c
 | `heap-less`, `heap-first` | Figures measured at an earlier start: how much smaller the game's first heap was than what the game was told it had. The first-table rule reads them. |
 | `recorder.dat`, `regs.dat` | With `recorder`: the threads' places, and the registers of the threads it watches. |
 | `patch-died` | With `patch-trial`: the game ended while the patches were on trial. |
+
+## Texture reduction
+
+Choose **Settings → Texture reduction** for all games started with the game loader.
+**Auto** keeps the existing profiles and `texhalf` files. **On** tries to save memory
+by lowering texture detail. **Off** keeps full detail, which can cause missing textures
+in games with limited texture memory, including Ocarina of Time.
+
+To make an exception, open a game's **Advanced → Texture reduction** and use
+Left or Right to pick **On** or **Off**. Press **X** to use the global setting again.
+Changes apply at the next launch and leave the NUP untouched. The game needs
+to use a supported texture format and loading path. Check the game's log for
+`[texhalf]` counts to see how many textures actually changed.
+
+For example, if you turn reduction on globally, consider turning it off for
+Donkey Kong Bananza, where earlier tests showed a visible loss of detail.

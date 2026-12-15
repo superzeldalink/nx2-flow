@@ -175,7 +175,7 @@ static std::vector<std::string> mods_checked(const std::string& said) {
     return names;
 }
 
-enum AdvancedRow { kAdvancedMemory, kAdvancedRoom, kAdvancedLearn, kAdvancedLazy, kAdvancedVolume, kAdvancedAuto };
+enum AdvancedRow { kAdvancedMemory, kAdvancedRoom, kAdvancedLearn, kAdvancedLazy, kAdvancedVolume, kAdvancedAuto, kAdvancedTextures };
 
 // (a small file of the card has this text in it)
 static bool FileHas(const std::string& card_path, const char* text) {
@@ -190,7 +190,18 @@ static bool FileHas(const std::string& card_path, const char* text) {
     return all.find(text) != std::string::npos;
 }
 enum SettingRow { kSetFolder, kSetSource, kSetUsbSpeed, kSetPcHost, kSetStart, kSetWhole, kSetShelf, kSetCovers, kSetCases, kSetTheme, kSetDownload, kSetTransfer, kSetCap, kSetRescan, kSetDups, kSetFiles,
-                  kSetRenderer, kSetFps, kSetEndless, kSetViews, kSetDump, kSetSounds, kSetMusic, kSetLabels, kSetProgress, kSetGameDiagnostics };
+                  kSetRenderer, kSetFps, kSetEndless, kSetViews, kSetDump, kSetSounds, kSetMusic, kSetLabels, kSetProgress, kSetGameDiagnostics, kSetTextures };
+
+const char* TextureLabel(const std::string& mode) {
+    return mode == "on" ? "On" : mode == "off" ? "Off" : "Auto";
+}
+
+std::string NextTextureMode(const std::string& mode, int dir, const char* fallback) {
+    if (dir == 0) return fallback;
+    if (mode == "on") return dir > 0 ? "off" : fallback;
+    if (mode == "off") return dir > 0 ? fallback : "on";
+    return dir > 0 ? "on" : "off";
+}
 
 // What the two advanced numbers may be (docs/layout.md), and the steps the pad takes.
 constexpr int kMemoryLow = 2048, kMemoryHigh = 12288, kMemoryStep = 128, kMemoryConsole = 8992;
@@ -425,6 +436,8 @@ void App::LoadSettings() {
     show_labels = Value(cfg, "labels") != "off";
     progress_screens = Value(cfg, "progress") != "off";
     game_diagnostics = Value(cfg, "game_diagnostics") != "off";
+    texture_reduction = Value(cfg, "texture_reduction");
+    if (texture_reduction != "on" && texture_reduction != "off") texture_reduction = "auto";
     unpack_keep = Value(cfg, "unpack_keep") == "on";
     romfs_parts = Value(cfg, "romfs_parts") == "always";
     Extract::SetRomfsAlwaysInParts(romfs_parts);
@@ -458,6 +471,7 @@ void App::SaveSettings() {
     cfg["labels"] = show_labels ? "on" : "off";
     cfg["progress"] = progress_screens ? "on" : "off";
     cfg["game_diagnostics"] = game_diagnostics ? "on" : "off";
+    cfg["texture_reduction"] = texture_reduction;
     cfg["unpack_keep"] = unpack_keep ? "on" : "off";
     cfg["romfs_parts"] = romfs_parts ? "always" : "auto";
     static const char* const kLevels[] = {"off", "low", "medium", "high"};
@@ -3866,10 +3880,24 @@ std::vector<App::Row> App::AdvancedRows() {
                     "Game loader only. The loader's own fixes (a smaller heap table, known code patches): each is tried, and taken "
                     "back if the game stops starting with it. Left/Right: make them or not. X: try again what was left out.",
                     true});
+    const std::string textures = Value(game_cfg, "texture_reduction");
+    const std::string label = textures == "on" || textures == "off" ? TextureLabel(textures)
+                              : std::string{"Global ("} + TextureLabel(texture_reduction) + ")";
+    rows.push_back({"Texture reduction", label,
+                    "Game loader only. On reduces eligible textures as they load. Off keeps full detail and may need more memory. "
+                    "X restores the global setting. Takes effect next launch.", true});
     return rows;
 }
 
 void App::ChangeAdvanced(int row, int dir) {
+    if (row == kAdvancedTextures) {
+        const Settings before = game_cfg;
+        const auto mode = NextTextureMode(Value(game_cfg, "texture_reduction"), dir, "");
+        if (mode.empty()) game_cfg.erase("texture_reduction");
+        else game_cfg["texture_reduction"] = mode;
+        if (!WriteGameCfg()) game_cfg = before;
+        return;
+    }
     if (row == kAdvancedVolume) {
         // (game.cfg's "volume", a percentage: the loader's volume.c. Not there: 100)
         static constexpr int kSteps[] = {100, 150, 200, 300, 400};
@@ -4016,7 +4044,7 @@ void App::UpdateAdvanced(const Input& in) {
     if (in.up && advanced_cursor > 0) {
         --advanced_cursor;
     }
-    if (in.down && advanced_cursor < kAdvancedAuto) {
+    if (in.down && advanced_cursor < kAdvancedTextures) {
         ++advanced_cursor;
     }
     if (in.left) {
@@ -4376,6 +4404,9 @@ std::vector<App::Row> App::SettingsRows() {
                     "Show progress while preparing or restoring LayeredFS files.", true});
     rows.push_back({"In-game diagnostics", game_diagnostics ? "On" : "Off",
                     "Show FPS, free memory, HDR and rumble at launch in supported games. Hold ZL + ZR and click both sticks for 2 seconds to toggle during play.", true});
+    rows.push_back({"Texture reduction", TextureLabel(texture_reduction),
+                    "Game loader only. Auto follows game profiles and texhalf files. On saves memory by reducing detail in supported textures. "
+                    "Off keeps full detail. Override in Advanced for each game.", true});
     return rows;
 }
 
@@ -4500,6 +4531,9 @@ void App::ChangeSetting(int row, int dir, bool press) {
         break;
     case kSetGameDiagnostics:
         game_diagnostics = !game_diagnostics;
+        break;
+    case kSetTextures:
+        texture_reduction = NextTextureMode(texture_reduction, dir, "auto");
         break;
     case kSetEndless:
         endless = !endless;

@@ -17,7 +17,9 @@
 // The SDK may relocate a file again after unrelocating it: a file done here is marked in its relocation table's word at +0x0C,
 // which the SDK's Relocate and Unrelocate don't read (they read +4, +8 and the sections from +0x10), and isn't done twice.
 //
-// <folder>/texhalf: on. Its text may give the smallest side that is cut (default 512).
+// In Auto, <folder>/texhalf enables reduction. Its text may give the smallest side that is cut (default 512).
+// "release" after it ("512 release"): the memory a cut file no longer uses is given back to the process (see give_back).
+// "two=1024" after it: a texture of both sides 1024 or more loses its two largest levels (a quarter of its sides).
 // OoT only: "512 cucco" keeps the hatch item's body and shared fur textures at full resolution.
 // The calls run on the game's threads: no C library there (see log.c); only loops of this file's own and nx2_log.
 #ifdef NX2_TEXHALF_TEST  // (built on the PC by the workspace's texhalf_test.py: the file's work alone)
@@ -47,12 +49,15 @@ typedef uint64_t u64;
 
 __attribute__((unused)) static u32 min_side = 512;
 __attribute__((unused)) static void (*sdk_relocate)(void *table);
-__attribute__((unused)) static u64 files_done, textures_done, before_bytes, after_bytes, files_left;
+__attribute__((unused)) static u64 files_done, textures_done, before_bytes, after_bytes, files_left, baked_kept;
 // (<folder>/texhalf "dry": each file is checked and what would be cut is counted and said, nothing written: how much smaller a
 // game's textures would be, its pictures left as they are. Bananza, 2026-12-11: its later stages need more memory than it has.
 // A file relocated again is counted again.)
 __attribute__((unused)) static int dry;
 __attribute__((unused)) static u64 files_dry;
+// (<folder>/texhalf "release", see give_back)
+__attribute__((unused)) static int release;
+__attribute__((unused)) static u64 released_bytes, release_refused;
 
 static u16 r16(const u8 *p) { return (u16)(p[0] | p[1] << 8); }
 static u32 r32(const u8 *p) { return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24; }
@@ -140,6 +145,22 @@ static const char *cucco_texture(const u8 *file, u64 brtd, u64 at) {
 }
 #endif
 
+// A scene's baked light ("RBake_..." in the ModuleSystem games: Splatoon Raiders has 300, up to 8192 x 8192), which the game
+// copies into an atlas of its own. Raiders' ground, which is lit by it, was a flat yellow with reduction on, when these were
+// a level smaller (2026-12-15). Left whole.
+// (at: the file offset of the texture's length-prefixed name, as BRTI +0x60 is before relocation)
+static int baked_light(const u8 *file, u64 brtd, u64 at) {
+    static const char prefix[] = "RBake_";
+    const u32 n = sizeof prefix - 1;
+    if (at >= brtd || brtd - at < 2 + n || r16(file + at) < n) return 0;
+    for (u32 k = 0; k < n; k++)
+        if (file[at + 2 + k] != (u8)prefix[k]) return 0;
+    return 1;
+}
+
+// A texture of both sides this or more loses its two largest levels, not one (0: none does). <folder>/texhalf "two=<side>".
+u32 nx2_texhalf_two;
+
 typedef struct {
     u8 *brti;
     u32 mips, fmt, w, h, bhl, size, alignment, cut;
@@ -178,7 +199,16 @@ u8 *nx2_texhalf_file(u8 *f, u32 smallest) {
         }
         if (at - x->first != x->size || x->alignment > 0x200) return NULL;
         // (cut: a plain 2D texture, block-linear, one sample, of more than one level, both sides at least the smallest cut)
+        // (cut: the levels it loses, 0 for none)
         x->cut = b[0x11] == 2 && r32(b + 0x5c) == 1 && r16(b + 0x12) == 0 && r32(b + 0x18) == 1 && x->mips >= 2 && x->w >= smallest && x->h >= smallest;
+        if (x->cut && nx2_texhalf_two && x->mips >= 3 && x->w >= nx2_texhalf_two && x->h >= nx2_texhalf_two) x->cut = 2;
+        if (x->cut && baked_light(f, brtd, r64(b + 0x60))) {
+            x->cut = 0;
+#if !defined(NX2_TEXHALF_CAVE) && !defined(NX2_TEXHALF_TEST)
+            if (__atomic_add_fetch(&baked_kept, 1, __ATOMIC_RELAXED) == 1)
+                nx2_log("[texhalf] baked light (RBake_...) is left at its full size: the first is %u x %u\n", (u64)x->w, (u64)x->h);
+#endif
+        }
 #ifdef NX2_LOADER
         if (keep_cucco && x->cut) {
             const char *name = cucco_texture(f, brtd, r64(b + 0x60));
@@ -188,7 +218,7 @@ u8 *nx2_texhalf_file(u8 *f, u32 smallest) {
             }
         }
 #endif
-        if (x->cut) x->bhl = level_bhl(bh, x->h, 1, x->bhl);
+        if (x->cut) x->bhl = level_bhl(bh, x->h, x->cut, x->bhl);
         order[i] = i;
     }
     for (u32 i = 1; i < count; i++)  // (by where their data is)
@@ -202,7 +232,7 @@ u8 *nx2_texhalf_file(u8 *f, u32 smallest) {
         const Tex *x = &t[order[i]];
         if (align_up(at, x->alignment ? x->alignment : 1) != x->first) return NULL;
         at = x->first + x->size;
-        any |= x->cut;
+        any |= x->cut != 0;
     }
     if (align_up(at, 0x1000) != rlt || !any) return NULL;
 #if !defined(NX2_TEXHALF_CAVE) && !defined(NX2_TEXHALF_TEST)
@@ -210,8 +240,8 @@ u8 *nx2_texhalf_file(u8 *f, u32 smallest) {
         u64 before = 0, after = 0, cuts = 0;
         for (u32 i = 0; i < count; i++) {
             if (!t[i].cut) continue;
-            const u64 first_level = r64(f + t[i].mipat + 8) - t[i].first;
-            before += t[i].size, after += t[i].size - first_level, cuts++;
+            const u64 taken = r64(f + t[i].mipat + 8ull * t[i].cut) - t[i].first;
+            before += t[i].size, after += t[i].size - taken, cuts++;
         }
         const u64 tex = __atomic_add_fetch(&textures_done, cuts, __ATOMIC_RELAXED);
         const u64 b = __atomic_add_fetch(&before_bytes, before, __ATOMIC_RELAXED), a = __atomic_add_fetch(&after_bytes, after, __ATOMIC_RELAXED);
@@ -231,11 +261,11 @@ u8 *nx2_texhalf_file(u8 *f, u32 smallest) {
         zero(f + pos, start - pos);
         if (x->cut) {
             // Every offset was checked against the block layout above. Rebase
-            // levels 1..last onto the new start, reading one slot ahead.
-            const u64 second = r64(f + x->mipat + 8);
-            const u64 first_level = second - x->first;
-            const u32 w = (x->w >> 1) ? (x->w >> 1) : 1, h = (x->h >> 1) ? (x->h >> 1) : 1, mips = x->mips - 1;
-            const u64 n = x->size - first_level;
+            // the levels that stay onto the new start, reading ahead of what is written.
+            const u64 second = r64(f + x->mipat + 8ull * x->cut);  // (the first level that stays)
+            const u64 taken = second - x->first;
+            const u32 w = (x->w >> x->cut) ? (x->w >> x->cut) : 1, h = (x->h >> x->cut) ? (x->h >> x->cut) : 1, mips = x->mips - x->cut;
+            const u64 n = x->size - taken;
             move_down(f + start, f + second, n);
             w16(b + 0x16, mips);
             w32(b + 0x24, w), w32(b + 0x28, h), w32(b + 0x2c, 1);
@@ -243,8 +273,8 @@ u8 *nx2_texhalf_file(u8 *f, u32 smallest) {
             w32(b + 0x50, (u32)n);
             u8 *levels = f + x->mipat;
             for (u32 k = 0; k < mips; k++)
-                w64(levels + 8ull * k, start + (r64(levels + 8ull * (k + 1)) - second));
-            w64(levels + 8ull * mips, 0);
+                w64(levels + 8ull * k, start + (r64(levels + 8ull * (k + x->cut)) - second));
+            for (u32 k = mips; k < x->mips; k++) w64(levels + 8ull * k, 0);
             before += x->size, after += n, cuts++;
             pos = start + n;
         } else {
@@ -274,17 +304,58 @@ u8 *nx2_texhalf_file(u8 *f, u32 smallest) {
 }
 
 #ifndef NX2_TEXHALF_TEST
+#ifdef NX2_LOADER
+// A game that maps each file's memory by itself (MapPhysicalMemory) and has the textures used where the file is keeps all of that
+// memory, however small the cut made the file: Splatoon Raiders' 3.3 GB of files were as large with reduction on as without, and
+// it ran short of memory either way (2026-12-15). With <folder>/texhalf "release", the whole pages between a cut file's new end
+// and its old one go back to the process. Nothing of the file is there any more: the textures' memory (the pool the SDK makes of
+// the BRTD block, by the size written there) and the relocation table are below. Only plain memory of that kind is given back,
+// by the kernel's own word (it refuses a heap's and what a driver holds); the game's unmapping of the whole stretch, when it
+// frees the file, passes over the gap. A game that keeps a freed file's memory for the next one would find the gap: hence asked
+// for by a game's folder, not done for all.
+static void give_back(const u8 *f, u32 was, u32 is) {
+    const u64 from = ((u64)f + is + 0xFFF) & ~0xFFFull, to = ((u64)f + was) & ~0xFFFull;
+    if (((u64)f & 0xFFF) || is >= was || to <= from) return;
+    if (nx2_lend_has((u64)f)) return;  // (a file in the pages the loader lent, lend.c: not the kernel's to take back)
+    MemoryInfo mi;
+    u32 pi;
+    u32 rc = svcQueryMemory(&mi, &pi, from);
+    if (!rc && ((mi.type & 0xFF) != MemType_Heap || mi.attr || mi.perm != Perm_Rw || mi.addr > from || mi.addr + mi.size < to)) rc = 0xFFFF;
+    if (!rc) rc = svcUnmapPhysicalMemory((void *)from, to - from);
+    if (!rc) {
+        __atomic_add_fetch(&released_bytes, to - from, __ATOMIC_RELAXED);
+        return;
+    }
+    const u64 n = __atomic_add_fetch(&release_refused, 1, __ATOMIC_RELAXED);
+    if (n <= 3) nx2_log("[texhalf] %x bytes at %x were not given back: %x (ffff: not memory the game mapped by itself)\n", to - from, from, (u64)rc);
+    if (n == 64 && !__atomic_load_n(&released_bytes, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&release, 0, __ATOMIC_RELAXED);
+        nx2_log("[texhalf] no file's memory could be given back in 64 tries: not tried any more\n");
+    }
+}
+#endif
+
 static void relocate(void *table) {
     u8 *t = (u8 *)table;
     if (r32(t) == SIG_RLT) {
-        u8 *moved = nx2_texhalf_file(t - r32(t + 4), min_side);
+        u8 *f = t - r32(t + 4);
+        const u32 was = r32(f + 0x1c);
+        u8 *moved = nx2_texhalf_file(f, min_side);
         if (moved) {
             t = moved;
             const u64 n = __atomic_add_fetch(&files_done, 1, __ATOMIC_RELAXED);
+#ifdef NX2_LOADER
+            if (__atomic_load_n(&release, __ATOMIC_RELAXED)) give_back(f, was, r32(f + 0x1c));
+#else
+            (void)was;
+#endif
             if (n <= 3 || n % 1000 == 0)
                 nx2_log("[texhalf] %u files, %u textures made smaller: %u MB of them -> %u MB (%u texture files left as they were)\n", n,
                         __atomic_load_n(&textures_done, __ATOMIC_RELAXED), __atomic_load_n(&before_bytes, __ATOMIC_RELAXED) >> 20,
                         __atomic_load_n(&after_bytes, __ATOMIC_RELAXED) >> 20, __atomic_load_n(&files_left, __ATOMIC_RELAXED));
+            if ((n <= 3 || n % 1000 == 0) && __atomic_load_n(&released_bytes, __ATOMIC_RELAXED))
+                nx2_log("[texhalf]   %u MB of these files' memory given back to the process so far (not given back: %u files')\n",
+                        __atomic_load_n(&released_bytes, __ATOMIC_RELAXED) >> 20, __atomic_load_n(&release_refused, __ATOMIC_RELAXED));
         } else if (!dry && r32(t - r32(t + 4)) == SIG_BNTX) {
             __atomic_add_fetch(&files_left, 1, __ATOMIC_RELAXED);
         }
@@ -292,12 +363,42 @@ static void relocate(void *table) {
     sdk_relocate(t);
 }
 
+#ifdef NX2_LOADER
+void nx2_game_setting(const char *key, char *to, u64 room);  // game.c
+
+// Called while binding the SDK import, before any texture is processed.
+static int texture_mode(void) {
+    char value[16];
+    nx2_game_setting("texture_reduction", value, sizeof value);
+    if (!strcmp(value, "on")) return 1;
+    if (!strcmp(value, "off")) return -1;
+    FILE *f = fopen("sdmc:/nx2-flow/menu.cfg", "rb");
+    if (!f) return 0;
+    int mode = 0;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, " texture_reduction = %15s", value) == 1)
+            mode = !strcmp(value, "on") ? 1 : !strcmp(value, "off") ? -1 : 0;
+    }
+    fclose(f);
+    return mode;
+}
+#endif
+
 void *nx2_texhalf_override(const char *name) {
     if (strcmp(name, "_ZN2nn4util15RelocationTable8RelocateEv")) return NULL;
     // (asked as the modules are bound: the C library may run here)
+    int mode = 0;
+#ifdef NX2_LOADER
+    mode = texture_mode();
+    if (mode < 0) {
+        nx2_log("[texhalf] texture reduction off in settings\n");
+        return NULL;
+    }
+#endif
     FILE *f = fopen(nx2_file("texhalf"), "rb");
-    if (!f && !nx2_auto_oot) return NULL;
-    char text[32] = {0};
+    if (!f && !nx2_auto_oot && !mode) return NULL;
+    char text[64] = {0};
     if (f) {
         fread(text, 1, sizeof text - 1, f);
         fclose(f);
@@ -309,10 +410,16 @@ void *nx2_texhalf_override(const char *name) {
     keep_cucco = !dry && nx2_game_title_id == 0x0400486024dec000ull &&
                  (!strcmp(end, " cucco") || !strcmp(end, " cucco\n") || !strcmp(end, " cucco\r\n"));
 #endif
+#ifdef NX2_LOADER
+    release = !dry && strstr(end, "release") != NULL;
+#endif
+    const char *two = strstr(end, "two=");
+    const unsigned long two_side = two ? strtoul(two + 4, NULL, 10) : 0;
     if (side >= 16 && side <= 16384) min_side = (u32)side;
+    nx2_texhalf_two = two_side >= 32 && two_side <= 16384 && two_side >= min_side ? (u32)two_side : 0;
     sdk_relocate = (void (*)(void *))nx2_symbol(name);
     if (!sdk_relocate) {
-        nx2_log("[texhalf] <folder>/texhalf is there, but no module defines %s: textures are left as they are\n", name);
+        nx2_log("[texhalf] no module defines %s: textures are left as they are\n", name);
         return NULL;
     }
     if (dry)
@@ -320,7 +427,9 @@ void *nx2_texhalf_override(const char *name) {
                 (u64)min_side);
     else
         nx2_log("[texhalf] textures of both sides %u or more lose their largest level as the game loads them\n", (u64)min_side);
+    if (nx2_texhalf_two) nx2_log("[texhalf] <folder>/texhalf says two=%u: those of both sides %u or more lose their two largest levels\n", (u64)nx2_texhalf_two, (u64)nx2_texhalf_two);
 #ifdef NX2_LOADER
+    if (release) nx2_log("[texhalf] <folder>/texhalf says release: the pages a cut file no longer uses are given back to the process\n");
     if (keep_cucco) nx2_log("[texhalf] OoT Cucco item texture test enabled\n");
 #endif
     return (void *)relocate;
