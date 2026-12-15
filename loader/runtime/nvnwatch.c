@@ -24,6 +24,7 @@ static struct {
     char name[56];
     Fn4 real;
     u32 calls;
+    int hud_open, hud_close, hud_present;
     int held;  // (not done with <folder>/nogpu there)
     int shows;  // (it shows a picture: the game's pictures a second are said by these)
 } watched[WATCHED];
@@ -93,19 +94,19 @@ static void texture_seen(u64 texture, u64 builder, u64 back, u64 frame) {
     if (fresh) {
         char line[260];
         nx2_mem_callers_text(from, TEX_FRAMES, line, sizeof line);
-        nx2_log("[nvn] a texture of %u by %u by %u, %u levels, format %u, target %u: %u KB of a pool; made from %s\n", (u64)w, (u64)h, (u64)d, (u64)l, (u64)f, (u64)g,
+        nx2_log_async("[nvn] a texture of %u by %u by %u, %u levels, format %u, target %u: %u KB of a pool; made from %s\n", (u64)w, (u64)h, (u64)d, (u64)l, (u64)f, (u64)g,
                 bytes >> 10, line);
     }
 }
 void nx2_nvn_textures_said(void) {
     const u32 n = ntexkinds;
     if (!tex_count) return;
-    nx2_log("[nvn] the game has made %u textures, %u MB of pools' memory in all; those of 4 MB and more, by size and maker (%u kinds; %u more not kept):\n",
+    nx2_log_async("[nvn] the game has made %u textures, %u MB of pools' memory in all; those of 4 MB and more, by size and maker (%u kinds; %u more not kept):\n",
             (u64)tex_count, tex_bytes >> 20, (u64)n, (u64)tex_missed);
     for (u32 k = 0; k < n; k++) {
         char line[260];
         nx2_mem_callers_text(texkinds[k].from, TEX_FRAMES, line, sizeof line);
-        nx2_log("[nvn]   %u of %u by %u by %u, %u levels, format %u, target %u: %u MB in all; from %s\n", (u64)texkinds[k].count, (u64)texkinds[k].w,
+        nx2_log_async("[nvn]   %u of %u by %u by %u, %u levels, format %u, target %u: %u MB in all; from %s\n", (u64)texkinds[k].count, (u64)texkinds[k].w,
                 (u64)texkinds[k].h, (u64)texkinds[k].d, (u64)texkinds[k].levels, (u64)texkinds[k].format, (u64)texkinds[k].target, texkinds[k].bytes >> 20, line);
     }
 }
@@ -134,17 +135,17 @@ static u64 called(u32 k, u64 a, u64 b, u64 c, u64 d, u64 back, u64 frame) {
             // game that ends as it loads a new place with this at its top ended for lack of it)
             u64 most = 0, held = 0;
             svcGetInfo(&most, 31, CUR_PROCESS_HANDLE, 0), svcGetInfo(&held, 32, CUR_PROCESS_HANDLE, 0);
-            nx2_log("[nvn] 256 pictures shown in %u ms: %u a second, the longest wait between two %u ms; memory for graphics: %u of %u MB in use\n", ms, ms ? 256000 / ms : 0,
+            nx2_log_async("[nvn] 256 pictures shown in %u ms: %u a second, the longest wait between two %u ms; memory for graphics: %u of %u MB in use\n", ms, ms ? 256000 / ms : 0,
                     armTicksToNs(shown_longest) / 1000000, held >> 20, most >> 20);
             shown_longest = 0;
         }
         since = now;
     }
     if (n <= 6 || (n & (n - 1)) == 0)
-        nx2_log("[nvn] %s, call %u (%x, %x, %x, %x)%s\n", watched[k].name, (u64)n, a, b, c, d, watched[k].held ? ": not done (<folder>/nogpu)" : "");
+        nx2_log_async("[nvn] %s, call %u (%x, %x, %x, %x)%s\n", watched[k].name, (u64)n, a, b, c, d, watched[k].held ? ": not done (<folder>/nogpu)" : "");
     if (!strcmp(watched[k].name, "nvnMemoryPoolInitialize") && nx2_ipclog) {
         const u64 *w = (const u64 *)b;
-        nx2_log("[nvn] pool %u: builder %x %x %x %x %x %x\n", (u64)n, w[0], w[1], w[2], w[3], w[4], w[5]);
+        nx2_log_async("[nvn] pool %u: builder %x %x %x %x %x %x\n", (u64)n, w[0], w[1], w[2], w[3], w[4], w[5]);
     }
     if (watched[k].held) return 0;
     // (<folder>/nvnlock: one watched call at a time, whichever thread makes it. A try: the game ended with two of them under way.)
@@ -161,10 +162,19 @@ static u64 called(u32 k, u64 a, u64 b, u64 c, u64 d, u64 back, u64 frame) {
         }
     }
     if (nx2_nvnlock) depth++;
+#ifdef NX2_LOADER
+    if (!nogpu && watched[k].hud_present)
+        nx2_hud_present((void *)a, (void *)b, (u32)c, shown_last);
+    if (watched[k].hud_close) nx2_hud_close((void *)a);
+#endif
     const u64 r = watched[k].real(a, b, c, d);
+#ifdef NX2_LOADER
+    if (!nogpu && (r & 255) && watched[k].hud_open)
+        nx2_hud_window(real_get, device_seen, (void *)a, (void *)b);
+#endif
     if (nx2_nvnlock && !--depth) __atomic_store_n(&owner, 0, __ATOMIC_RELEASE);
     mark(k, n, 1, a, b, r);
-    if (n <= 6) nx2_log("[nvn] %s, call %u: back (%x)\n", watched[k].name, (u64)n, r);
+    if (n <= 6) nx2_log_async("[nvn] %s, call %u: back (%x)\n", watched[k].name, (u64)n, r);
     if ((r & 0xFF) && !strcmp(watched[k].name, "nvnTextureInitialize")) texture_seen(a, b, back, frame);
     // (the functions that make something answer whether they could: one that couldn't is always said, with what it was asked)
     if (!(r & 0xFF) && strstr(watched[k].name, "Initialize"))
@@ -195,7 +205,7 @@ static void *get_watched(void *device, const char *name) {
     if (device) device_seen = device;
     if (p && !strcmp(name, "nvnMemoryPoolBuilderSetStorage") && __atomic_load_n(&nx2_lazy.on, __ATOMIC_ACQUIRE)) {
         real_set_storage = (SetStorage)p;
-        nx2_log("[nvn] the game asks for %s: its pools' memory is mapped first (lazy memory)\n", name);
+        nx2_log_async("[nvn] the game asks for %s: its pools' memory is mapped first (lazy memory)\n", name);
         return (void *)set_storage_lazy;
     }
     if (lazy_only) return p;
@@ -208,10 +218,10 @@ static void *get_watched(void *device, const char *name) {
     if (!p || !(queue || window || made)) return p;
     const int work = !strcmp(name, "nvnQueueSubmitCommands") || !strcmp(name, "nvnQueuePresentTexture") || !strcmp(name, "nvnQueuePresentTextureSync") ||
                      !strcmp(name, "nvnQueueFlush") || !strcmp(name, "nvnQueueFinish") || !strcmp(name, "nvnQueueFenceSync") ||
-                     !strcmp(name, "nvnQueueInitialize") || !strcmp(name, "nvnWindowInitialize") || !strcmp(name, "nvnWindowAcquireTexture") || made;
+                     !strcmp(name, "nvnQueueInitialize") || !strcmp(name, "nvnWindowInitialize") || !strcmp(name, "nvnWindowAcquireTexture") || !strcmp(name, "nvnWindowFinalize") || made;
     static u32 said;
     if (!work) {
-        if (said++ < 80) nx2_log("[nvn] the game asks for %s\n", name);
+        if (said++ < 80) nx2_log_async("[nvn] the game asks for %s\n", name);
         return p;
     }
     for (u32 k = 0; k < watched_count; k++)
@@ -221,8 +231,11 @@ static void *get_watched(void *device, const char *name) {
     strncpy(watched[k].name, name, sizeof watched[k].name - 1);
     watched[k].real = (Fn4)p;
     watched[k].held = ((nogpu & 1) && !strcmp(name, "nvnQueueSubmitCommands")) || ((nogpu & 2) && !strncmp(name, "nvnQueuePresentTexture", 22));
+    watched[k].hud_open = !strcmp(name, "nvnWindowInitialize");
+    watched[k].hud_close = !strcmp(name, "nvnWindowFinalize");
+    watched[k].hud_present = !strcmp(name, "nvnQueuePresentTexture");
     watched[k].shows = !strncmp(name, "nvnQueuePresentTexture", 22);
-    nx2_log("[nvn] the game asks for %s: watched%s\n", name, watched[k].held ? ", and not done (<folder>/nogpu)" : "");
+    nx2_log_async("[nvn] the game asks for %s: watched%s\n", name, watched[k].held ? ", and not done (<folder>/nogpu)" : "");
     return (void *)entries[k];
 }
 
@@ -233,7 +246,7 @@ static void *loader_watched(const char *name) {
     static Loader real;
     if (!real) real = (Loader)nx2_symbol("nvnBootstrapLoader");
     void *p = real ? real(name) : NULL;
-    nx2_log("[nvn] the game's own driver is asked for %s: %p\n", name, (u64)p);
+    nx2_log_async("[nvn] the game's own driver is asked for %s: %p\n", name, (u64)p);
     if (p && !strcmp(name, "nvnDeviceGetProcAddress")) {
         real_get = (GetProc)p;
         return (void *)get_watched;
@@ -262,7 +275,7 @@ void *nx2_nvn_watch(const char *name) {
         if (f) {
             static int said;
             fclose(f);
-            if (!said++) nx2_log("[nvn] <folder>/nvnnative: the game's driver is not watched, and the log has no line of how fast the game runs\n");
+            if (!said++) nx2_log_async("[nvn] <folder>/nvnnative: the game's driver is not watched, and the log has no line of how fast the game runs\n");
             if (!nx2_lazy_want) return NULL;
             lazy_only = 1;  // (but for its pools' memory, which lazy memory maps first)
             return (void *)loader_watched;

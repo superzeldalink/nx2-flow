@@ -190,7 +190,7 @@ static bool FileHas(const std::string& card_path, const char* text) {
     return all.find(text) != std::string::npos;
 }
 enum SettingRow { kSetFolder, kSetSource, kSetUsbSpeed, kSetPcHost, kSetStart, kSetWhole, kSetShelf, kSetCovers, kSetCases, kSetTheme, kSetDownload, kSetTransfer, kSetCap, kSetRescan, kSetDups, kSetFiles,
-                  kSetRenderer, kSetFps, kSetEndless, kSetViews, kSetDump, kSetSounds, kSetMusic, kSetLabels, kSetProgress };
+                  kSetRenderer, kSetFps, kSetEndless, kSetViews, kSetDump, kSetSounds, kSetMusic, kSetLabels, kSetProgress, kSetGameDiagnostics };
 
 // What the two advanced numbers may be (docs/layout.md), and the steps the pad takes.
 constexpr int kMemoryLow = 2048, kMemoryHigh = 12288, kMemoryStep = 128, kMemoryConsole = 8992;
@@ -424,6 +424,7 @@ void App::LoadSettings() {
     endless = Value(cfg, "endless") != "off";
     show_labels = Value(cfg, "labels") != "off";
     progress_screens = Value(cfg, "progress") != "off";
+    game_diagnostics = Value(cfg, "game_diagnostics") != "off";
     unpack_keep = Value(cfg, "unpack_keep") == "on";
     romfs_parts = Value(cfg, "romfs_parts") == "always";
     Extract::SetRomfsAlwaysInParts(romfs_parts);
@@ -456,6 +457,7 @@ void App::SaveSettings() {
     cfg["endless"] = endless ? "on" : "off";
     cfg["labels"] = show_labels ? "on" : "off";
     cfg["progress"] = progress_screens ? "on" : "off";
+    cfg["game_diagnostics"] = game_diagnostics ? "on" : "off";
     cfg["unpack_keep"] = unpack_keep ? "on" : "off";
     cfg["romfs_parts"] = romfs_parts ? "always" : "auto";
     static const char* const kLevels[] = {"off", "low", "medium", "high"};
@@ -4372,6 +4374,8 @@ std::vector<App::Row> App::SettingsRows() {
     rows.push_back({"Button labels", show_labels ? "On" : "Off", "Show controller button badges on on-screen controls.", true});
     rows.push_back({"Loading screens", progress_screens ? "On" : "Off",
                     "Show progress while preparing or restoring LayeredFS files.", true});
+    rows.push_back({"In-game diagnostics", game_diagnostics ? "On" : "Off",
+                    "Show FPS, free memory, HDR and rumble at launch in supported games. Hold ZL + ZR and click both sticks for 2 seconds to toggle during play.", true});
     return rows;
 }
 
@@ -4493,6 +4497,9 @@ void App::ChangeSetting(int row, int dir, bool press) {
     }
     case kSetFps:
         show_fps = !show_fps;
+        break;
+    case kSetGameDiagnostics:
+        game_diagnostics = !game_diagnostics;
         break;
     case kSetEndless:
         endless = !endless;

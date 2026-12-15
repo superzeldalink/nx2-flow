@@ -46,11 +46,9 @@ static void put_num(char *line, int *n, u64 v, unsigned base, int min, int upper
     while (k) put(line, n, t[--k]);
 }
 
-void nx2_log(const char *fmt, ...) {
+static void write_log(int wait_for_card, const char *fmt, va_list ap) {
     char line[512];
     int n = 0;
-    va_list ap;
-    va_start(ap, fmt);
     for (const char *f = fmt; *f; f++) {
         if (*f != '%') {
             put(line, &n, *f);
@@ -79,7 +77,6 @@ void nx2_log(const char *fmt, ...) {
         default: put(line, &n, *f); break;
         }
     }
-    va_end(ap);
     const u64 at = __atomic_fetch_add(&ring_in, (u64)n, __ATOMIC_SEQ_CST);
     for (int k = 0; k < n; k++) ring[(at + (u64)k) & (RING - 1)] = line[k];
     // A thread of the game's in a stretch where its SDK has said it isn't to be taken off its core (the count in the thread's own
@@ -89,8 +86,22 @@ void nx2_log(const char *fmt, ...) {
     svcOutputDebugString(line, (u64)n);
     // With the game running, the line is on the card before its caller goes on: a fault ends the program at once on a Switch 2, and
     // the lines of the 50 ms before it were lost with it. (Only system calls here: the writer thread does the writing.)
-    if (waiting)
+    if (wait_for_card && waiting)
         for (int k = 0; k < 1000 && flushed < at + (u64)n; k++) svcSleepThread(500000);
+}
+
+void nx2_log(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    write_log(1, fmt, ap);
+    va_end(ap);
+}
+
+void nx2_log_async(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    write_log(0, fmt, ap);
+    va_end(ap);
 }
 // (<folder>/nowait: never. A thread of the game's that logged waited for the card's open, write, sync and close, tens of ms: a game
 // with a resolution that changes as it plays makes a texture of a new size now and then, and its drawing thread waited for that

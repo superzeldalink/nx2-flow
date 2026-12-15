@@ -73,6 +73,9 @@ void nx2_fit_table_is(const u8 *byml, u64 size, const u8 *raw, u64 raw_size, int
 int nx2_fit_table_known(char *name, u32 room, u32 *size, u64 *sum);
 void nx2_fit_propose(const Nx2FitHeap *m, u32 n, u32 torn, u32 looks, u32 seconds, u64 mapped, u32 apart, u32 told, u32 told_from, int last);
 void nx2_fit_looked(u32 looks);
+extern int nx2_auto_oot, nx2_auto_totk;
+void nx2_measured_table(const u8 *data, u64 size, u8 *main_image, u64 text);
+void nx2_fit_gameshare(u32 reason, u64 elapsed_ns);
 void nx2_fit_died(u32 looks, int ran_short);
 const char *nx2_patch_folder(void);
 void nx2_notice(const char *fmt, ...);  // a paragraph for the one who starts the game: <folder>/notice.txt, shown by the menu (printf's own format)
@@ -201,6 +204,16 @@ u8 *nx2_texhalf_file(u8 *file, u32 smallest);  // a texture file before its relo
 // gl2.c (Switch 2): the game's imports that go to the host's OpenGL, or nowhere, in place of the SDK's graphics driver
 void *nx2_override(const char *name);  // what an import of this name is bound to, or null: the modules' own
 void *nx2_hdr_override(const char *name);    // hdr.c: a Switch 2 game's QueryDisplayHdrStatus
+// The optional read benchmark finishes before the SDK starts using this space.
+extern u8 nx2_launch_scratch[960 * 1024];
+extern u32 nx2_hdr_mode, nx2_rumble_mode, nx2_hud_visible;
+void nx2_hud_start(void);
+void nx2_hud_buttons(u64 buttons, u32 id);
+void nx2_hud_window(void *(*get)(void *, const char *), void *device, void *window, void *builder);
+void nx2_hud_close(void *window);
+void nx2_hud_present(void *queue, void *window, u32 index, u64 tick);
+void *nx2_rumble_override(const char *name); // rumble.c: optional Welcome Tour vibration diagnostics
+void *nx2_rumble_batch(void *original);      // SDK's internal SendVibrationValues call
 void *nx2_mic_override(const char *name);    // mic.c: the game's microphone streams, null-safe
 void *nx2_audio_override(const char *name);  // audio2.c: the same for the game's sound
 void *nx2_nvn_override(const char *name);    // nvn2.c: the same for a game that draws with NVN
@@ -244,6 +257,7 @@ void nx2_ipc_answer(u8 *message, u32 result, const u8 *raw, u32 raw_size, u32 ob
 // log.c: a log any thread can write, the game's included (no C library, no thread-local storage: the game's threads have the
 // console's own in theirs). %s %x %X (64 bit) %u %d %p %c only. A thread of the port's writes it to <folder>/log.txt.
 void nx2_log(const char *fmt, ...);
+void nx2_log_async(const char *fmt, ...);  // never wait for the card on a timing-sensitive thread
 void nx2_log_start(void);
 void nx2_log_wait(int on);  // 1: every line is on the card before nx2_log returns
 // 1: the long log, every system call the game makes for its first 1500 and more besides. For finding out why a game doesn't run;

@@ -156,13 +156,45 @@ static int performance_mode(void) { return res_h > 720; }  // 1: boost
 
 // The controllers' buttons, as the game reads them: seen here for the menu's sake.
 static u64 pad_seen;  // every button down in a state read since the last picture
+#ifdef NX2_LOADER
+#define SAMPLE(state, id) nx2_hud_buttons((state)[1], *(id))
+#else
+#define SAMPLE(state, id) ((void)0)
+#endif
 #define PAD(n) \
     static void (*real_pad##n)(u64 *, const u32 *); \
     static void pad##n(u64 *state, const u32 *id) { \
         real_pad##n(state, id); \
+        SAMPLE(state, id); \
         pad_seen |= state[1]; \
     }
 PAD(0) PAD(1) PAD(2) PAD(3) PAD(4)
+#ifdef NX2_LOADER
+#define PADS(n) \
+    static int (*real_pads##n)(u64 *, int, const u32 *); \
+    static int pads##n(u64 *state, int count, const u32 *id) { \
+        const int got = real_pads##n(state, count, id); \
+        if (got > 0) SAMPLE(state, id); \
+        return got; \
+    }
+PADS(0) PADS(1) PADS(3)
+static void *hud_pad(const char *name) {
+#define STYLE(n, kind) \
+    if (!strcmp(name, "_ZN2nn3hid12GetNpadStateEPNS0_" kind "ERKj")) { \
+        real_pad##n = nx2_symbol(name); \
+        return real_pad##n ? pad##n : NULL; \
+    } \
+    if (!strcmp(name, "_ZN2nn3hid13GetNpadStatesEPNS0_" kind "EiRKj")) { \
+        real_pads##n = nx2_symbol(name); \
+        return real_pads##n ? pads##n : NULL; \
+    }
+    STYLE(0, "16NpadFullKeyState")
+    STYLE(1, "16NpadJoyDualState")
+    STYLE(3, "17NpadHandheldState")
+#undef STYLE
+    return NULL;
+}
+#endif
 enum { B_A = 1 << 0, B_B = 1 << 1, B_PLUS = 1 << 10, B_MINUS = 1 << 11, B_LEFT = 1 << 12 | 1 << 16, B_UP = 1 << 13 | 1 << 17,
        B_RIGHT = 1 << 14 | 1 << 18, B_DOWN = 1 << 15 | 1 << 19 };
 
@@ -744,6 +776,10 @@ static u32 get_save_data_size_watched(s64 *out_data, s64 *out_journal, const voi
 #endif
 
 void *nx2_override(const char *name) {
+#ifdef NX2_LOADER
+    if (!strcmp(name, "_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE"))
+        return nx2_rumble_override(name);
+#endif
     {  // (<folder>/vam: the SDK's address regions, from a pool; vam.c. <folder>/debug: what the game opened and compared; peek.c)
         void *v = nx2_vam_override(name);
         if (v) return v;
@@ -843,6 +879,10 @@ void *nx2_override(const char *name) {
         if (native) nx2_log("[gl] a Switch 2 game, or <folder>/native is there: the game's own graphics are left to its SDK\n");
     }
     if (native) {
+#ifdef NX2_LOADER
+        void *pad = hud_pad(name);
+        if (pad) return pad;
+#endif
         extern void *nx2_nvn_watch(const char *name);  // (nvnwatch.c: the driver's own functions, counted as the game calls them)
         void *watch = nx2_nvn_watch(name);
         if (watch) return watch;

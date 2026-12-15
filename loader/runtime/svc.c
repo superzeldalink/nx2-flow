@@ -486,6 +486,9 @@ static struct {
     u8 calls[256];  // how often each command was answered (its low byte): the first few answers carry handles, see below
 } stood[STOOD];
 static u32 stood_count, stood_objects;
+#ifdef NX2_LOADER
+static u64 stpl_nine;
+#endif
 static void put32(u8 *p, u32 v) { p[0] = (u8)v, p[1] = (u8)(v >> 8), p[2] = (u8)(v >> 16), p[3] = (u8)(v >> 24); }
 static int starts(const char *n, const char *with) {
     for (; *with; n++, with++)
@@ -615,6 +618,10 @@ static void stood_answer(u64 *r, u8 *m, u32 h, const char *who) {
         const int first = dom ? rd32(dom + 4) == 0x100 : who[1] == 'n';
         const u32 in_bytes = dom ? (u32)dom[2] | (u32)dom[3] << 8 : q ? (w1 & 0x3FF) * 4 - (u32)(q - m - 8) : tipc ? (w1 & 0x3FF) * 4 : 0;
         result = stood_result(who + 3, first, in_bytes, reads);
+#ifdef NX2_LOADER
+        if (cmd == 9 && !result && starts(stood[index].name, "stpl:u") && !stood[index].name[6])
+            __atomic_store_n(&stpl_nine, armGetSystemTick(), __ATOMIC_RELEASE);
+#endif
         // (In a domain a new object is a number, not a handle, and it comes after whatever else the answer has: right after
         // the answer's header for a command that hands back an object and nothing else, as the ones that open an interface do
         // (seen in the system's own answers). So that is where one is put, every time: a number costs nothing, and a game asks
@@ -914,6 +921,10 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
         u64 b, bs;
         const u8 *d = nx2_ipc_data(m, &b, &bs);
         const u32 reason = d + 36 <= m + 0x100 ? rd32(d + 32) : 0;
+#ifdef NX2_LOADER
+        const u64 tick = __atomic_exchange_n(&stpl_nine, 0, __ATOMIC_ACQUIRE);
+        if (tick) nx2_fit_gameshare(reason, armTicksToNs(armGetSystemTick() - tick));
+#endif
         nx2_log("[applet] the SDK reports why the game ends (result %x): kept from the system\n", (u64)reason);
         nx2_ipc_answer(m, 0, NULL, 0, 0);
         r[0] = 0;

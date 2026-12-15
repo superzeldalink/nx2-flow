@@ -135,8 +135,13 @@ its slot and the title's own put back.
 | `transfer_queue` | how many such blocks may wait for the card before the network is held back (2 to 64; 8 when absent) |
 | `transfer_rcvbuf_kb` | the receiving socket's own buffer, in KB (64 to 2048; 256 when absent) |
 | `split` | MB: a file the receiver is sent that is larger than this is written in parts of this size (`Name.001`, `Name.002`, ...). Absent: a file is written whole, and in parts of just under 4 GB only where the card can't take it whole |
+| `game_diagnostics` | `on` (default) or `off`. The setting controls initial visibility on the game loader's watched native NVN path. |
 
-The loader reads none of these: they are the menu's.
+The loader reads only `game_diagnostics` here. In a supported game hold ZL, ZR and both stick clicks on the same controller for two seconds. Release before toggling again. This leaves the next launch setting alone. The game still receives the buttons.
+
+The strip shows presents per second, free process memory in MiB, the last reported display mode and the last sampled vibration mode (`HD2` for a mounted Switch 2 device in native mode, `NX` for compatibility or a legacy device). Dashes mean there is no reading yet. The vibration indicator describes SDK state and cannot measure motor strength. LayeredFS launches and `nvnnative` bypass this display.
+
+The loader reuses the launch read buffer for cached NVN commands and pixels. It allocates no HUD heap or thread. A visible strip submits one copy and fence per present. Samples refresh about once per second. A zero-timeout fence check skips an update while the GPU is using its pixels.
 
 ## game.cfg
 
@@ -189,6 +194,7 @@ Besides `game.cfg`, `log.txt` and `crash.txt`, the game loader reads and writes 
 | `fit-state.txt`, `fit-before.zs`, `fit-applied.txt`, `fit-died` | loader | a fitted table's trial: its state (`trying`, `held`, `reverted`), the table before it, what was applied |
 | `exefs_patches/`, `exefs_patches-fallback/` | you, `nx2-fit`, or the loader by rule | `.ips` files named by the module's build id, in the folder or one level below |
 | `patch-trial`, `patch-died`, `patch-off` | loader (`patch-trial` also by `nx2-fit`) | the trial of `exefs_patches`: starts so far; the game ended itself with them; they are left out (with why, and a sum of the folder) |
+| `texhalf` | you | reduce eligible textures by one mip level (default minimum side 512). For the OoT hatch test, `512 cucco` keeps the seven item body and fur textures at full resolution. Empty the file to restore the usual reduction. |
 | `allocs`, `allocs.txt` | you / loader | with `allocs` there, every large piece a game takes from its heaps is written to `allocs.txt` (one game's heaps only: see the loader's `allocs.c`) |
 
 ## Starting a game

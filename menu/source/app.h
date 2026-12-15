@@ -278,6 +278,7 @@ private:
     bool show_fps{};
     bool show_labels{true}; // (Settings: the pad's buttons named on the menu's)
     bool progress_screens{true}; // (Settings: what a put back or a start is doing, on screen while it works)
+    bool game_diagnostics{true};
     bool pre_started{};
     std::string KeyFor(const std::string& action);
     bool Labels();

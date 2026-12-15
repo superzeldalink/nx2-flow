@@ -1486,6 +1486,9 @@ static void heaps_read(void) {
                 (u64)fixed_mb, (u64)nx2_game_apart_mb);
     } else
         nx2_log("[game] the game's own table of heaps keeps no address space apart from its heap\n");
+    // The main NSO is still in the loader's writable staging area.
+    if (nx2_module_count && !strcmp(nx2_modules[0].name, "main"))
+        nx2_measured_table(byml, size, (u8 *)nx2_images[0].image, nx2_images[0].text_size);
     if (nx2_game_apart_mb) {
         // (<folder>/heap-less: what the game's first heap was smaller by than what it was told of, measured at an earlier start
         // (svc.c) or read from its nninitStartup on the PC (nx2-fit/fitheap.py). The table's figure is the address space the
@@ -1499,7 +1502,7 @@ static void heaps_read(void) {
                 nx2_game_apart_mb = mb;
             }
             fclose(l);
-        }
+        } else if (nx2_auto_totk && nx2_game_apart_mb > 1076) nx2_game_apart_mb = 1076;
     }
     nx2_big_free(byml);
 }
@@ -1530,6 +1533,7 @@ void nx2_game_setting(const char *key, char *to, u64 room) {  // (for the runtim
 // it if the switch file names one (a path of the card, as "/folder/file"): for telling whether a file that was written on the
 // console is read slower than one written on a computer. Pieces of three sizes, from places all over the file and from places
 // each a little after the last.
+u8 nx2_launch_scratch[960 * 1024] __attribute__((aligned(0x1000)));
 static void read_test(void) {
     FILE *t = fopen(nx2_file("readtest"), "rb");
     if (!t) return;
@@ -1539,7 +1543,7 @@ static void read_test(void) {
         while (n && (other[n - 1] == '\n' || other[n - 1] == '\r' || other[n - 1] == ' ')) other[--n] = 0;
     }
     fclose(t);
-    static u8 piece[1 << 20] __attribute__((aligned(0x1000)));
+    u8 *piece = nx2_launch_scratch;
     FsFile second;
     const int two = other[0] && R_SUCCEEDED(fsFsOpenFile(fsdevGetDeviceFileSystem("sdmc"), other, FsOpenMode_Read, &second));
     static const u64 sizes[3] = {64u << 10, 256u << 10, 900u << 10};
@@ -2089,6 +2093,7 @@ int nx2_game_open(const char *path) {
     }
     room_said("with the game's modules and the table of its files in it");
     read_test();
+    nx2_hud_start();
     return 0;
 }
 #endif

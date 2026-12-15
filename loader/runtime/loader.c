@@ -366,7 +366,7 @@ void *nx2_plt_called(u32 i, u64 from) {
         const char *module = "?";
         u64 off = from;
         nx2_where(from, &module, &off);
-        nx2_log("[call] %s, from %s+%x\n", plt[i].name, module, off - 4);
+        nx2_log_async("[call] %s, from %s+%x\n", plt[i].name, module, off - 4);
     }
     // Once its first call is said, a slot is given the function itself, and the game's later calls go straight to it, as on its
     // console. Left as they were, every call from the game's code to its SDK or its C library came through here for the whole
@@ -437,6 +437,13 @@ static void apply_rela(const Nx2Module *m, const Rela *r, u64 count) {
             if (!s->shndx) {  // an import the port answers itself (gl2.c)
                 void *mine = nx2_override(name);
                 if (mine) v = mine, overridden++;
+#ifdef NX2_LOADER
+            } else if (type == R_JUMP_SLOT && !strcmp(name, "_ZN2nn3hid6detail19SendVibrationValuesEPKNS0_21VibrationDeviceHandleEPKNS0_14VibrationValueEi") &&
+                       !strcmp(m->name, "sdk")) {
+                // VibrationNode::Update flushes its queue inside the SDK, bypassing the game's single-value import.
+                void *mine = nx2_rumble_batch(v);
+                if (mine) v = mine, overridden++;
+#endif
             } else if (!strncmp(name, "_ZN5movie", 9) || !strncmp(name, "_ZN2nn4diag6detail21GetProcessName", 34)) {
                 // (and a few a module calls of its own: the video player's start, the process's name)
                 void *mine = nx2_override(name);

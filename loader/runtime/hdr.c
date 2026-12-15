@@ -7,6 +7,7 @@
 #include "nx2.h"
 
 extern int nx2_compat;
+u32 nx2_hdr_mode;
 static u32 (*query_status)(u8 *, u32 *, u16 *, const void *);
 static const void *(*get_vi2_display)(const void *);
 static u32 (*query_mode)(u64 *, u64 *, u64 *, const void *);
@@ -19,6 +20,7 @@ static bool vi2_is_sdr(const void *vi2, const char *when) {
     u16 nits = 0;
     const u32 rc = query_vi2(&format, &nits, vi2);
     nx2_log("[hdr] vi2 %s result=%x format=%u nits=%u\n", when, (u64)rc, (u64)format, (u64)nits);
+    if (!rc) __atomic_store_n(&nx2_hdr_mode, format ? 2 : 1, __ATOMIC_RELAXED);
     return !rc && format == 0;
 }
 
@@ -43,6 +45,7 @@ static u32 hdr_status(u8 *on, u32 *format, u16 *nits, const void *display) {
     const unsigned last = __atomic_exchange_n(&previous, *on, __ATOMIC_RELAXED);
     // Keep later mode transitions visible without logging every frame.
     if (sample >= 4 && last == *on) return result;
+    __atomic_store_n(&nx2_hdr_mode, *on ? 2 : 1, __ATOMIC_RELAXED);
     nx2_log("[hdr] status result=0 on=%u format=%u nits=%u\n", (u64)*on, (u64)*format, (u64)*nits);
     const void *vi2 = get_vi2_display(display);
     if (!vi2) return result;

@@ -18,6 +18,7 @@
 // which the SDK's Relocate and Unrelocate don't read (they read +4, +8 and the sections from +0x10), and isn't done twice.
 //
 // <folder>/texhalf: on. Its text may give the smallest side that is cut (default 512).
+// OoT only: "512 cucco" keeps the hatch item's body and shared fur textures at full resolution.
 // The calls run on the game's threads: no C library there (see log.c); only loops of this file's own and nx2_log.
 #ifdef NX2_TEXHALF_TEST  // (built on the PC by the workspace's texhalf_test.py: the file's work alone)
 #include <stddef.h>
@@ -66,6 +67,17 @@ static u64 align_up(u64 a, u64 b) { return cdiv(a, b) * b; }
 __attribute__((optimize("no-tree-loop-distribute-patterns"))) static void move_down(u8 *to, const u8 *from, u64 n) {
     if (to == from) return;
     u64 k = 0;
+    // Texture levels are normally aligned. Load a whole 64-byte block before
+    // writing it since the destination can overlap the source at a lower address.
+    if ((((u64)to | (u64)from) & 15) == 0) {
+        typedef u8 Vec __attribute__((vector_size(16), may_alias));
+        for (; k + 64 <= n; k += 64) {
+            const Vec *src = (const Vec *)(from + k);
+            Vec *dst = (Vec *)(to + k);
+            const Vec a = src[0], b = src[1], c = src[2], d = src[3];
+            dst[0] = a, dst[1] = b, dst[2] = c, dst[3] = d;
+        }
+    }
     if ((((u64)to | (u64)from) & 7) == 0)
         for (; k + 8 <= n; k += 8) *(u64 *)(to + k) = *(const u64 *)(from + k);
     for (; k < n; k++) to[k] = from[k];
@@ -103,6 +115,30 @@ static u64 level_size(u32 bpb, u32 bw, u32 bh, u32 w, u32 h, u32 l, u32 bhl) {
     const u32 wl = (w >> l) ? (w >> l) : 1, hl = (h >> l) ? (h >> l) : 1;
     return align_up(cdiv(wl, bw) * bpb, 64) * align_up(cdiv(hl, bh), 8u << level_bhl(bh, h, l, bhl));
 }
+
+#ifdef NX2_LOADER
+static int keep_cucco;
+
+// Before relocation BRTI +0x60 is a file offset to a length-prefixed name, not a pointer.
+// The hatch item shares its model with PocketCucco and its fur texture with Cojiro.
+static const char *cucco_texture(const u8 *file, u64 brtd, u64 at) {
+    static const char *const names[] = {
+        "Mt_Item_PocketCucco_Body_AO", "Mt_Item_PocketCucco_Body_Nrm", "Mt_Item_PocketCucco_Body_Rgh",
+        "Mt_Item_PocketCucco_Body_Alb.00", "Mt_Item_PocketCucco_Body_Alb.01", "Mt_Item_PocketCucco_Body_Alb.02",
+        "Mt_Fur_Item_CojiroCucco_Tgt",
+    };
+    if (at >= brtd || brtd - at < 2) return NULL;
+    const u32 len = r16(file + at);
+    if (!len || len > brtd - at - 2) return NULL;
+    for (u32 i = 0; i < sizeof names / sizeof names[0]; i++) {
+        const char *name = names[i];
+        u32 k = 0;
+        while (k < len && name[k] && file[at + 2 + k] == (u8)name[k]) k++;
+        if (k == len && !name[k]) return name;
+    }
+    return NULL;
+}
+#endif
 
 typedef struct {
     u8 *brti;
@@ -143,6 +179,16 @@ u8 *nx2_texhalf_file(u8 *f, u32 smallest) {
         if (at - x->first != x->size || x->alignment > 0x200) return NULL;
         // (cut: a plain 2D texture, block-linear, one sample, of more than one level, both sides at least the smallest cut)
         x->cut = b[0x11] == 2 && r32(b + 0x5c) == 1 && r16(b + 0x12) == 0 && r32(b + 0x18) == 1 && x->mips >= 2 && x->w >= smallest && x->h >= smallest;
+#ifdef NX2_LOADER
+        if (keep_cucco && x->cut) {
+            const char *name = cucco_texture(f, brtd, r64(b + 0x60));
+            if (name) {
+                x->cut = 0;
+                nx2_log_async("[texhalf] full resolution: %s (%u x %u)\n", name, (u64)x->w, (u64)x->h);
+            }
+        }
+#endif
+        if (x->cut) x->bhl = level_bhl(bh, x->h, 1, x->bhl);
         order[i] = i;
     }
     for (u32 i = 1; i < count; i++)  // (by where their data is)
@@ -164,9 +210,8 @@ u8 *nx2_texhalf_file(u8 *f, u32 smallest) {
         u64 before = 0, after = 0, cuts = 0;
         for (u32 i = 0; i < count; i++) {
             if (!t[i].cut) continue;
-            u32 bpb = 1, bw = 1, bh = 1;
-            format(t[i].fmt, &bpb, &bw, &bh);
-            before += t[i].size, after += t[i].size - level_size(bpb, bw, bh, t[i].w, t[i].h, 0, t[i].bhl), cuts++;
+            const u64 first_level = r64(f + t[i].mipat + 8) - t[i].first;
+            before += t[i].size, after += t[i].size - first_level, cuts++;
         }
         const u64 tex = __atomic_add_fetch(&textures_done, cuts, __ATOMIC_RELAXED);
         const u64 b = __atomic_add_fetch(&before_bytes, before, __ATOMIC_RELAXED), a = __atomic_add_fetch(&after_bytes, after, __ATOMIC_RELAXED);
@@ -184,23 +229,22 @@ u8 *nx2_texhalf_file(u8 *f, u32 smallest) {
         u8 *b = x->brti;
         const u64 start = align_up(pos, x->alignment ? x->alignment : 1);
         zero(f + pos, start - pos);
-        u32 bpb = 1, bw = 1, bh = 1;
-        format(x->fmt, &bpb, &bw, &bh);
         if (x->cut) {
-            const u64 first_level = level_size(bpb, bw, bh, x->w, x->h, 0, x->bhl);
+            // Every offset was checked against the block layout above. Rebase
+            // levels 1..last onto the new start, reading one slot ahead.
+            const u64 second = r64(f + x->mipat + 8);
+            const u64 first_level = second - x->first;
             const u32 w = (x->w >> 1) ? (x->w >> 1) : 1, h = (x->h >> 1) ? (x->h >> 1) : 1, mips = x->mips - 1;
-            const u32 bhl = level_bhl(bh, x->h, 1, x->bhl);
             const u64 n = x->size - first_level;
-            move_down(f + start, f + x->first + first_level, n);
+            move_down(f + start, f + second, n);
             w16(b + 0x16, mips);
             w32(b + 0x24, w), w32(b + 0x28, h), w32(b + 0x2c, 1);
-            w32(b + 0x34, bhl);
+            w32(b + 0x34, x->bhl);
             w32(b + 0x50, (u32)n);
-            u64 a = start;
-            for (u32 k = 0; k < x->mips; k++) {
-                w64(f + x->mipat + 8ull * k, k < mips ? a : 0);
-                if (k < mips) a += level_size(bpb, bw, bh, w, h, k, bhl);
-            }
+            u8 *levels = f + x->mipat;
+            for (u32 k = 0; k < mips; k++)
+                w64(levels + 8ull * k, start + (r64(levels + 8ull * (k + 1)) - second));
+            w64(levels + 8ull * mips, 0);
             before += x->size, after += n, cuts++;
             pos = start + n;
         } else {
@@ -252,12 +296,19 @@ void *nx2_texhalf_override(const char *name) {
     if (strcmp(name, "_ZN2nn4util15RelocationTable8RelocateEv")) return NULL;
     // (asked as the modules are bound: the C library may run here)
     FILE *f = fopen(nx2_file("texhalf"), "rb");
-    if (!f) return NULL;
+    if (!f && !nx2_auto_oot) return NULL;
     char text[32] = {0};
-    fread(text, 1, sizeof text - 1, f);
-    fclose(f);
+    if (f) {
+        fread(text, 1, sizeof text - 1, f);
+        fclose(f);
+    }
     dry = text[0] == 'd' && text[1] == 'r' && text[2] == 'y';
-    const unsigned long side = strtoul(text + (dry ? 3 : 0), NULL, 10);
+    char *end;
+    const unsigned long side = strtoul(text + (dry ? 3 : 0), &end, 10);
+#ifdef NX2_LOADER
+    keep_cucco = !dry && nx2_game_title_id == 0x0400486024dec000ull &&
+                 (!strcmp(end, " cucco") || !strcmp(end, " cucco\n") || !strcmp(end, " cucco\r\n"));
+#endif
     if (side >= 16 && side <= 16384) min_side = (u32)side;
     sdk_relocate = (void (*)(void *))nx2_symbol(name);
     if (!sdk_relocate) {
@@ -268,7 +319,10 @@ void *nx2_texhalf_override(const char *name) {
         nx2_log("[texhalf] <folder>/texhalf says dry: textures of both sides %u or more that would lose their largest level are counted, none changed\n",
                 (u64)min_side);
     else
-        nx2_log("[texhalf] <folder>/texhalf is there: textures of both sides %u or more lose their largest level as the game loads them\n", (u64)min_side);
+        nx2_log("[texhalf] textures of both sides %u or more lose their largest level as the game loads them\n", (u64)min_side);
+#ifdef NX2_LOADER
+    if (keep_cucco) nx2_log("[texhalf] OoT Cucco item texture test enabled\n");
+#endif
     return (void *)relocate;
 }
 #endif

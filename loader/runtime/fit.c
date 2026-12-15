@@ -401,15 +401,23 @@ static Row *fixed_row(const char *name);
 // Bananza takes the entire amount reported to it. It never writes heap-first, so the
 // mapping rule cannot start it. Reproduce the measured p-8 table only for its exact
 // original layout and the two observed Civ VII budgets. No texture file is changed.
-static int bananza_start(u8 *byml, u32 size, char *said, u32 room) {
-    static const struct { const char *name; u32 mb; } sizes[] = {
+typedef struct { const char *name; u32 mb; } HeapSize;
+static int measured_start(u8 *byml, u32 size, char *said, u32 room, int profile) {
+    static const HeapSize bananza[] = {
         {"Font", 25}, {"GSys", 241}, {"LocalizeResource", 31}, {"PlayerResource", 330},
         {"SequenceResource", 10}, {"StationedLayoutResource", 280}, {"StationedResource", 340},
         {"StationedResourceTexture", 450}, {"SubScene", 2060}, {"VoxelSystem", 60},
     };
+    static const HeapSize oot[] = {
+        {"Actor", 282}, {"ActorInstanceHeap", 200}, {"Foliage", 170},
+        {"TextureHeap", 788}, {"ゲームグラフィックス", 1269},
+    };
+    static const HeapSize totk[] = {{"TextureHeap", 1616}, {"ゲームグラフィックス", 1725}};
+    const HeapSize *sizes = profile == 1 ? bananza : profile == 2 ? oot : totk;
+    const u32 bytes = profile == 1 ? sizeof bananza : profile == 2 ? sizeof oot : sizeof totk;
     if (!table_read(byml, size)) return 0;
     u32 used = 0;
-    for (u32 i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+    for (u32 i = 0; i < bytes / sizeof *sizes; i++) {
         const Row *r = fixed_row(sizes[i].name);
         const u32 v = sizes[i].mb * 1024;
         if (!r || r->kb <= v) return 0;
@@ -418,9 +426,32 @@ static int bananza_start(u8 *byml, u32 size, char *said, u32 room) {
         if (len < 0 || (u32)len >= room - used) return 0;
         used += (u32)len;
     }
-    return sum_of(byml, size) == 0x9b6c8a0867714b14ull;
+    return sum_of(byml, size) == (profile == 1 ? 0x9b6c8a0867714b14ull :
+                                  profile == 2 ? 0xb057dca6ad8d4511ull : 0x76aeb594adc80745ull);
 }
 
+// Only change the loaded image when the matching automatic table is in use.
+// Verify all four original instructions together before touching any of them.
+static int oot_pools(const u8 *img, u64 text, u8 *apply) {
+    if (!img) return 0;
+    static const u64 offsets[] = {0x2c00934, 0x344d78, 0xc30c24, 0xc30c2c};
+    static const u32 before[] = {0x52a1f000, 0x52860003, 0x52860003, 0x52860004};
+    static const u32 after[] = {0x52a15000, 0x52818003, 0x52818003, 0x52818004};
+    for (u32 i = 0; i < 4; ++i)
+        if (offsets[i] + 4 > text || memcmp(img + offsets[i], before + i, 4)) return 0;
+    if (apply) for (u32 i = 0; i < 4; ++i) memcpy(apply + offsets[i], after + i, 4);
+    return 1;
+}
+
+static int zelda_build;
+int nx2_auto_oot, nx2_auto_totk;
+void nx2_measured_table(const u8 *data, u64 size, u8 *main_image, u64 text) {
+    if (!data || !zelda_build || (state_is != 1 && state_is != 2) || state_table_before) return;
+    if (zelda_build == 2 && size == 3596 && !strcmp(nx2_game_display_version, "1.1.1"))
+        nx2_auto_oot = sum_of(data, size) == 0xb057dca6ad8d4511ull && oot_pools(main_image, text, main_image);
+    if (zelda_build == 3 && size == 3716 && !strcmp(nx2_game_display_version, "1.4.3"))
+        nx2_auto_totk = sum_of(data, size) == 0x76aeb594adc80745ull;
+}
 static void own_table(int off, int *profile) {
     static u8 byml[TABLE_MOST], out[TABLE_MOST], zs[TABLE_MOST + 64];
     static char text[4096], said[1500];
@@ -442,16 +473,25 @@ static void own_table(int off, int *profile) {
     text[n] = 0;
     const s64 told_last = key_number(text, "mb"), given = key_number(text, "given");
     const int automatic = strstr(text, "from=automatic") != NULL;
-    if (automatic && nx2_game_title_id == 0x040074a01bf12000ull && !strcmp(nx2_game_display_version, "3.2.0") &&
-        !nx2_game_cfg_mb && !there_is(nx2_file("told-learned")) && (given == 6190 || given == 6192) && told_last == given - 64 &&
-        size == 2744 && sum == 0x8530a053453d4548ull && !strcmp(name, "Product.Nin_Ounce_NVN2.HeapDef.byml.zs")) {
-        if (!bananza_start(byml, size, said, sizeof said)) return;
+    int picked = 0;
+    if (automatic && !nx2_game_cfg_mb && !there_is(nx2_file("told-learned")) && (given == 6190 || given == 6192) &&
+        !strcmp(name, "Product.Nin_Ounce_NVN2.HeapDef.byml.zs")) {
+        if (nx2_game_title_id == 0x040074a01bf12000ull && !strcmp(nx2_game_display_version, "3.2.0") &&
+            told_last == given - 64 && size == 2744 && sum == 0x8530a053453d4548ull) picked = 1;
+        if (zelda_build == 2 && !strcmp(nx2_game_display_version, "1.1.1") && size == 3596 && sum == 0xa8a9ff0067aebbebull) picked = 2;
+        if (zelda_build == 3 && !strcmp(nx2_game_display_version, "1.4.3") && size == 3716 && sum == 0x2c36e41ea8b6aa77ull &&
+            !there_is(nx2_file("heap-less"))) picked = 3;
+    }
+    if (picked) {
+        if (!measured_start(byml, size, said, sizeof said, picked)) return;
+        const u32 target = picked == 1 ? 6168 : picked == 2 ? 6826 : 6128;
         const u32 zn = nx2_fit_packed(byml, size, zs);
-        const int len = snprintf(text, sizeof text, "nx2-flow fit 1\ntable %s\ntold 6168\nzs %u %llx\nover 0 0 0\ntold-was %u 0\n"
-                                 "looks 100 seconds 0\ntook 0 of 0\nshort 0 apart 0\nrule bananza\n%s",
-                                 name, zn, (unsigned long long)sum_of(zs, zn), (u32)told_last, said);
+        const int len = snprintf(text, sizeof text, "nx2-flow fit 1\ntable %s\ntold %u\nzs %u %llx\nover 0 0 0\ntold-was %u 0\n"
+                                 "looks 100 seconds 0\ntook 0 of 0\nshort 0 apart 0\nrule %s\n%s",
+                                 name, target, zn, (unsigned long long)sum_of(zs, zn), (u32)told_last,
+                                 picked == 1 ? "bananza" : picked == 2 ? "oot" : "totk", said);
         if (len > 0 && (size_t)len < sizeof text && file_write(nx2_file("fit-next.zs"), zs, zn) &&
-            file_write(nx2_file("fit-next.txt"), (const u8 *)text, (u32)len)) *profile = 1;
+            file_write(nx2_file("fit-next.txt"), (const u8 *)text, (u32)len)) *profile = picked;
         return;
     }
     n = file_read(nx2_file("heap-first"), (u8 *)text, 31);
@@ -632,7 +672,7 @@ void nx2_fit_start(const char *folder, int off) {
         !(v = line_of(next, "zs")) || sscanf(v, "%llu %llx", &zs_size, &zs_sum) != 2 || !(v = line_of(next, "over")) ||
         sscanf(v, "%u %llu %llx", &was_over, &was_size, &was_sum) != 3 || !(v = line_of(next, "told-was")) || sscanf(v, "%u %u", &told_was, &told_from) != 2 ||
         !(v = line_of(next, "looks")) || sscanf(v, "%u", &looks) != 1 || zn <= 0 || (unsigned long long)zn != zs_size || sum_of(zs, (u64)zn) != zs_sum ||
-        told < 512 || (told > told_was && !(profile && told == 6168))) {  // only the profile just measured and written above may use the slack
+        told < 512 || (told > told_was && !(profile && told == (profile == 1 ? 6168 : profile == 2 ? 6826 : 6128)))) {  // only the profile just measured and written above may use the slack
         nx2_log("[fit] the table of heaps the last run left doesn't hold together (fit-next.txt, fit-next.zs): not put in place\n");
         return;
     }
@@ -672,7 +712,11 @@ void nx2_fit_start(const char *folder, int off) {
     snprintf(state_name, sizeof state_name, "%s", name);
     trying = 1, held_at = looks + 20 < 180 ? looks + 20 : 180;
     const int by_rule = line_of(next, "rule") != NULL;
-    if (profile) {
+    if (profile >= 2) {
+        if (profile == 2) nx2_notice("Ocarina of Time uses smaller foliage and texture pools and reduced high-resolution textures for this table.");
+        nx2_notice("Trying measured %s heap sizes with %u MiB reported. Startup failure restores the previous memory settings.",
+                   profile == 2 ? "Ocarina of Time" : "Tears of the Kingdom", told);
+    } else if (profile) {
         nx2_log("[fit] trying the Bananza 3.2.0 heap table for a 6168 MB heap, on trial for %u looks\n", (u64)held_at);
         nx2_notice("Trying the measured Bananza heap sizes with a 6168 MB game heap. Texture resolution stays unchanged. "
                    "The previous settings will return if startup fails.");
@@ -934,6 +978,11 @@ void nx2_fit_ran(u32 seconds) {
     state_write(state_name);
     nx2_log("[fit] the table of heaps on trial has held (the game ran %u s with it; its heaps are not of the kind read here): it stays\n", (u64)seconds);
 }
+// Only discount the specific applet abort immediately after the GameShare stand-in.
+static u32 gameshare_abort;
+void nx2_fit_gameshare(u32 reason, u64 elapsed_ns) {
+    __atomic_store_n(&gameshare_abort, reason == 0x2a2 && elapsed_ns <= 2000000000ull, __ATOMIC_RELEASE);
+}
 // ... and the game ended itself before that (heaps.c's thread). After a refused mapping: short of the same as before, the table is
 // not worse than the one before it and stays. Without one: a heap was too small for the game, and the next start takes the table back.
 void nx2_fit_died(u32 looks, int ran_short) {
@@ -943,6 +992,14 @@ void nx2_fit_died(u32 looks, int ran_short) {
         state_write(state_name);
         nx2_log("[fit] the game ended itself %u s into a fitted table's trial, after a mapping was refused: short of memory beside its heap as before, not of "
                 "a heap. The table stays; what this run measured is fitted at the next start\n", (u64)looks);
+        return;
+    }
+    if (__atomic_load_n(&gameshare_abort, __ATOMIC_ACQUIRE) && nx2_game_title_id == 0x040074a01bf12000ull &&
+        !strcmp(nx2_game_display_version, "3.2.0") && state_put_sum == 0x437dc5d999f5ad84ull &&
+        state_put_size == 2754 && state_put_told == 6168) {
+        if (state_tries) --state_tries;
+        state_write(state_name);
+        nx2_log("[fit] Bananza GameShare interrupted this trial (stpl:u 9, result 2a2). Retry the same table.\n");
         return;
     }
     char b[64];
@@ -1160,6 +1217,11 @@ void nx2_own_patches(const char *module, const u8 *img, u64 image_size, u64 text
     }
     if (there_is(nx2_file("patch-off"))) return;
     char made[160] = "";
+    if (nx2_game_title_id == 0x0400f2c0115b6001ull && !strcmp(build, "6FC84352F8FF29908D3E708F11BE183A9593C8E6"))
+        zelda_build = 3;
+    if (nx2_game_title_id == 0x0400486024dec000ull && !strcmp(build, "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348")) {
+        if (!there_is(nx2_file("exefs_patches")) && oot_pools(img, text, NULL)) zelda_build = 2;
+    }
     // a Unity game's sound output
     static const u8 fmod_default[16] = {0xA8, 0x04, 0x80, 0x52, 0x08, 0x00, 0x00, 0xB9, 0xE0, 0x03, 0x1F, 0x2A, 0xC0, 0x03, 0x5F, 0xD6};
     u64 at = 0;
@@ -1167,11 +1229,17 @@ void nx2_own_patches(const char *module, const u8 *img, u64 image_size, u64 text
     for (u64 k = 0; k + 16 <= text; k += 4)
         if (img[k] == 0xA8 && !memcmp(img + k, fmod_default, 16)) at = k, hits++;
     if (hits == 1 && has_text(img, image_size, "FMOD NX Output") && has_text(img, image_size, "FMOD Ounce Output")) {
-        const u32 to = 0x52800488;  // (mov w8, #0x24)
-        if (words_written("exefs_patches/audio-nx-output", build, &at, &to, 1)) {
+        // The measured Silksong output takes 16-bit samples. Match the two
+        // format edits in prepare.py only for this build and original code.
+        const u64 audio_at[] = {at, 0xc13cc, 0xc13f0};
+        const u32 audio_to[] = {0x52800488, 0x52800048, 0xb90000a8};
+        const int pcm16 = !strcmp(build, "6B6A7A79C9F2D96BE0115CD1901EB0DB") && at == 0xc1320 && text >= 0xc13f4 &&
+                          code32(img + audio_at[1]) == 0xb94000a8 && code32(img + audio_at[2]) == 0xb9042008;
+        if (words_written("exefs_patches/audio-nx-output", build, audio_at, audio_to, pcm16 ? 3 : 1)) {
+            if (pcm16) nx2_log("[patch] Silksong FMOD mixer set to the output's 16-bit sample format\n");
             snprintf(made + strlen(made), sizeof made - strlen(made), "its sound output (audio-nx-output)");
             nx2_log("[patch] by rule, a Unity game's sound: main+%x %x -> %x, the output a Switch game's SDK calls make (\"FMOD NX Output\"), not the one that "
-                    "lists devices through a service this process isn't given; written to exefs_patches/audio-nx-output/%s.ips\n", at, (u64)0x528004A8u, (u64)to, build);
+                    "lists devices through a service this process isn't given; written to exefs_patches/audio-nx-output/%s.ips\n", at, (u64)0x528004A8u, (u64)audio_to[0], build);
         }
     } else if (hits)
         nx2_log("[patch] the function that names a Unity game's default sound output is there %u times, or not both outputs are: left as it is\n", (u64)hits);
