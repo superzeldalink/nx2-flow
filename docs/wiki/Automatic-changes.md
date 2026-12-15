@@ -52,6 +52,19 @@ It leaves texture resolution alone and skips existing heap tables and manual mem
 An older, measured 1770 MiB layout has a separate recovery rule for a failed 450 MiB
 allocation. Normal retries of smaller loads do not trigger it.
 
+### Ocarina of Time
+
+For version 1.1.1, a clean automatic setup can select the 6962 MiB profile after the first
+launch records the original heap table and memory budget. The loader checks the build,
+original table and host budget before applying the profile. The game gets a 924 MiB
+TextureHeap and a 1405 MiB graphics heap. The profile keeps this split on subsequent
+launches and retains startup recovery. Older 6826 MiB installations keep their matching
+in-memory adjustments.
+
+If you use the PC preparation tool, run it again to update an older table. Its fixed
+profile includes `nofit` and `noheaps`. Remove any leftover `allocs` marker from the
+game folder when updating by hand. The in-game display works without heap profiling.
+
 ## Turning things off by hand
 
 All of these are empty files in the game's folder (`/nx2-flow/<title id>/`):

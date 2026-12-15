@@ -402,6 +402,10 @@ static Row *fixed_row(const char *name);
 // mapping rule cannot start it. Reproduce the measured p-8 table only for its exact
 // original layout and the two observed Civ VII budgets. No texture file is changed.
 typedef struct { const char *name; u32 mb; } HeapSize;
+static const u64 oot_table_sum = 0x4d96c2817d7ca7d1ull;
+static u32 measured_told(int profile) {
+    return profile == 1 ? 6168 : profile == 2 ? 6962 : profile == 3 ? 6128 : 0;
+}
 static int measured_start(u8 *byml, u32 size, char *said, u32 room, int profile) {
     static const HeapSize bananza[] = {
         {"Font", 25}, {"GSys", 241}, {"LocalizeResource", 31}, {"PlayerResource", 330},
@@ -410,7 +414,7 @@ static int measured_start(u8 *byml, u32 size, char *said, u32 room, int profile)
     };
     static const HeapSize oot[] = {
         {"Actor", 282}, {"ActorInstanceHeap", 200}, {"Foliage", 170},
-        {"TextureHeap", 788}, {"ゲームグラフィックス", 1269},
+        {"TextureHeap", 924}, {"ゲームグラフィックス", 1405},
     };
     static const HeapSize totk[] = {{"TextureHeap", 1616}, {"ゲームグラフィックス", 1725}};
     const HeapSize *sizes = profile == 1 ? bananza : profile == 2 ? oot : totk;
@@ -427,7 +431,7 @@ static int measured_start(u8 *byml, u32 size, char *said, u32 room, int profile)
         used += (u32)len;
     }
     return sum_of(byml, size) == (profile == 1 ? 0x9b6c8a0867714b14ull :
-                                  profile == 2 ? 0xb057dca6ad8d4511ull : 0x76aeb594adc80745ull);
+                                  profile == 2 ? oot_table_sum : 0x76aeb594adc80745ull);
 }
 
 // Only change the loaded image when the matching automatic table is in use.
@@ -447,8 +451,11 @@ static int zelda_build;
 int nx2_auto_oot, nx2_auto_totk;
 void nx2_measured_table(const u8 *data, u64 size, u8 *main_image, u64 text) {
     if (!data || !zelda_build || (state_is != 1 && state_is != 2) || state_table_before) return;
-    if (zelda_build == 2 && size == 3596 && !strcmp(nx2_game_display_version, "1.1.1"))
-        nx2_auto_oot = sum_of(data, size) == 0xb057dca6ad8d4511ull && oot_pools(main_image, text, main_image);
+    if (zelda_build == 2 && size == 3596 && !strcmp(nx2_game_display_version, "1.1.1")) {
+        // Existing 6826 installs also need their matching in-memory pool edits.
+        const u64 sum = sum_of(data, size);
+        nx2_auto_oot = (sum == oot_table_sum || sum == 0xb057dca6ad8d4511ull) && oot_pools(main_image, text, main_image);
+    }
     if (zelda_build == 3 && size == 3716 && !strcmp(nx2_game_display_version, "1.4.3"))
         nx2_auto_totk = sum_of(data, size) == 0x76aeb594adc80745ull;
 }
@@ -484,7 +491,7 @@ static void own_table(int off, int *profile) {
     }
     if (picked) {
         if (!measured_start(byml, size, said, sizeof said, picked)) return;
-        const u32 target = picked == 1 ? 6168 : picked == 2 ? 6826 : 6128;
+        const u32 target = measured_told(picked);
         const u32 zn = nx2_fit_packed(byml, size, zs);
         const int len = snprintf(text, sizeof text, "nx2-flow fit 1\ntable %s\ntold %u\nzs %u %llx\nover 0 0 0\ntold-was %u 0\n"
                                  "looks 100 seconds 0\ntook 0 of 0\nshort 0 apart 0\nrule %s\n%s",
@@ -672,7 +679,7 @@ void nx2_fit_start(const char *folder, int off) {
         !(v = line_of(next, "zs")) || sscanf(v, "%llu %llx", &zs_size, &zs_sum) != 2 || !(v = line_of(next, "over")) ||
         sscanf(v, "%u %llu %llx", &was_over, &was_size, &was_sum) != 3 || !(v = line_of(next, "told-was")) || sscanf(v, "%u %u", &told_was, &told_from) != 2 ||
         !(v = line_of(next, "looks")) || sscanf(v, "%u", &looks) != 1 || zn <= 0 || (unsigned long long)zn != zs_size || sum_of(zs, (u64)zn) != zs_sum ||
-        told < 512 || (told > told_was && !(profile && told == (profile == 1 ? 6168 : profile == 2 ? 6826 : 6128)))) {  // only the profile just measured and written above may use the slack
+        told < 512 || (told > told_was && told != measured_told(profile))) {  // only a measured profile may use the slack
         nx2_log("[fit] the table of heaps the last run left doesn't hold together (fit-next.txt, fit-next.zs): not put in place\n");
         return;
     }
@@ -908,7 +915,7 @@ static int save_fit(u32 told, u32 told_from, u32 told_new, u32 looks, u32 second
 }
 
 void nx2_fit_balance(const Nx2FitHeap *m, u32 n, const Nx2FitMiss *miss, u32 looks, u32 seconds) {
-    if (!can_balance) return;
+    if (!can_balance || nx2_auto_oot) return;
     if (!first_miss) first_miss = looks;
     if (looks < 45 || looks - first_miss < 10) return;
     if (!balance_table(m, n, miss, looks)) {
@@ -945,7 +952,9 @@ void nx2_fit_balance(const Nx2FitHeap *m, u32 n, const Nx2FitMiss *miss, u32 loo
 // `mapped`: bytes the game had mapped beside its heap when it was first refused; `apart`: MB its table keeps apart for them.
 // `last`: the game is ending (written whatever it says; otherwise only a table that differs from the one written before is).
 void nx2_fit_propose(const Nx2FitHeap *m, u32 n, u32 torn, u32 looks, u32 seconds, u64 mapped, u32 apart, u32 told, u32 told_from, int last) {
-    if (!table_size || !mapped || !apart || !mods[0]) return;
+    // OoT's smaller texture pool failed at the egg hatch despite apparently free
+    // heap space. Keep the measured split and retain ordinary startup recovery.
+    if (nx2_auto_oot || !table_size || !mapped || !apart || !mods[0]) return;
     const s64 short_of = (s64)apart - (s64)(mapped >> 20);
     const s64 take = (short_of > 0 ? short_of : 0) + 64;
     u32 told_new = 0, there = 0, taken = 0;
