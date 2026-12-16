@@ -202,6 +202,9 @@ u8 *nx2_texhalf_file(u8 *f, u32 smallest) {
         // (cut: the levels it loses, 0 for none)
         x->cut = b[0x11] == 2 && r32(b + 0x5c) == 1 && r16(b + 0x12) == 0 && r32(b + 0x18) == 1 && x->mips >= 2 && x->w >= smallest && x->h >= smallest;
         if (x->cut && nx2_texhalf_two && x->mips >= 3 && x->w >= nx2_texhalf_two && x->h >= nx2_texhalf_two) x->cut = 2;
+        // Mario Kart World's tiles of its terrain maps (Map_Grass_..., 512 by 512) have something above the
+        // low byte of this word (0x403, 0x304), and what it says is not known: such a texture is left whole.
+        if (x->cut && (r32(b + 0x34) >> 8)) x->cut = 0;
         if (x->cut && baked_light(f, brtd, r64(b + 0x60))) {
             x->cut = 0;
 #if !defined(NX2_TEXHALF_CAVE) && !defined(NX2_TEXHALF_TEST)
@@ -234,7 +237,16 @@ u8 *nx2_texhalf_file(u8 *f, u32 smallest) {
         at = x->first + x->size;
         any |= x->cut != 0;
     }
-    if (align_up(at, 0x1000) != rlt || !any) return NULL;
+    // (the relocation table follows the data on 4 KB; in files that say a smaller alignment of their own, as many of Mario Kart
+    // World's do with 512 bytes, on that)
+    u64 end_align = 0x1000;
+    if (align_up(at, end_align) != rlt) {
+        const u32 shift = f[0x0e];
+        if (shift < 9 || shift > 11) return NULL;
+        end_align = 1ull << shift;
+        if (align_up(at, end_align) != rlt) return NULL;
+    }
+    if (!any) return NULL;
 #if !defined(NX2_TEXHALF_CAVE) && !defined(NX2_TEXHALF_TEST)
     if (dry) {
         u64 before = 0, after = 0, cuts = 0;
@@ -283,7 +295,7 @@ u8 *nx2_texhalf_file(u8 *f, u32 smallest) {
             pos = start + x->size;
         }
     }
-    const u64 new_rlt = align_up(pos, 0x1000);
+    const u64 new_rlt = align_up(pos, end_align);
     zero(f + pos, new_rlt - pos);
     move_down(f + new_rlt, f + rlt, fsize - rlt);
     u8 *r = f + new_rlt;

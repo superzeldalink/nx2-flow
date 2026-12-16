@@ -31,7 +31,7 @@ typedef struct {
     char name[NAMED];
 } Kind;
 static Kind kinds[KINDS];
-static u32 nkinds, missed, lock, said, changed;
+static u32 nkinds, missed, lock, said, failures_said, changed;
 static u64 fails;  // (every piece a heap couldn't give, of any size)
 
 typedef u64 (*Take)(u64, u64, u64, u64);
@@ -84,8 +84,14 @@ void nx2_allocs_noted(u64 heap, u64 size, s32 align, u64 r, u64 most, u64 back, 
         }
     } else
         missed++;
-    const int say = (fresh && (!r || size >= (32u << 20))) && said < SAID;
-    if (say) said++;
+    // A run of equal-sized requests can fail only on the last one. Give the first
+    // failure of each kind its own log entry even if startup used up the success budget.
+    const int say = r ? fresh && size >= (32u << 20) && said < SAID
+                      : k < KINDS && kinds[k].failed == 1 && failures_said < SAID;
+    if (say) {
+        if (r) said++;
+        else failures_said++;
+    }
     changed = 1;
     __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
     if (say) {

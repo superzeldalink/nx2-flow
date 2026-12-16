@@ -157,15 +157,33 @@ static int performance_mode(void) { return res_h > 720; }  // 1: boost
 // The controllers' buttons, as the game reads them: seen here for the menu's sake.
 static u64 pad_seen;  // every button down in a state read since the last picture
 #ifdef NX2_LOADER
-#define SAMPLE(state, id) nx2_hud_buttons((state)[1], *(id))
+// Opt-in controller diagnostics: observe the game's newest sample, without polling HID a second time.
+static int trace_pad = -1;
+static void pad_sample(unsigned style, const u64 *state, u32 id, int got) {
+    if (got > 0 && (trace_pad != 1 || (style != 2 && style != 4))) nx2_hud_buttons(state[1], id);
+    if (trace_pad != 1) return;
+    static const char *const names[] = {"full", "pair", "left", "handheld", "right"};
+    static u64 last[5][10];
+    static u32 lines;
+    if (__atomic_load_n(&lines, __ATOMIC_RELAXED) >= 128) return;
+    const unsigned slot = id < 8 ? id : id == 32 ? 8 : 9;
+    const u64 buttons = got > 0 ? state[1] & 0xffffff : 0;
+    const u64 attr = got > 0 ? ((const u8 *)state)[32] : 0;
+    const u64 key = buttons | (attr << 24) | ((u64)(got > 0 ? 1 : 2) << 32);
+    if (__atomic_exchange_n(&last[style][slot], key, __ATOMIC_RELAXED) == key) return;
+    if (__atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) < 128)
+        nx2_log_async("[pad] %s id %u: %d samples, latest %u, attributes %x, buttons %x\n",
+                      names[style], (u64)id, (s64)got, got > 0 ? state[0] : 0, attr, buttons);
+}
+#define SAMPLE(style, state, id, got) pad_sample(style, state, *(id), got)
 #else
-#define SAMPLE(state, id) ((void)0)
+#define SAMPLE(style, state, id, got) ((void)0)
 #endif
 #define PAD(n) \
     static void (*real_pad##n)(u64 *, const u32 *); \
     static void pad##n(u64 *state, const u32 *id) { \
         real_pad##n(state, id); \
-        SAMPLE(state, id); \
+        SAMPLE(n, state, id, 1); \
         pad_seen |= state[1]; \
     }
 PAD(0) PAD(1) PAD(2) PAD(3) PAD(4)
@@ -174,11 +192,16 @@ PAD(0) PAD(1) PAD(2) PAD(3) PAD(4)
     static int (*real_pads##n)(u64 *, int, const u32 *); \
     static int pads##n(u64 *state, int count, const u32 *id) { \
         const int got = real_pads##n(state, count, id); \
-        if (got > 0) SAMPLE(state, id); \
+        SAMPLE(n, state, id, got); \
         return got; \
     }
-PADS(0) PADS(1) PADS(3)
+PADS(0) PADS(1) PADS(2) PADS(3) PADS(4)
 static void *hud_pad(const char *name) {
+    if (trace_pad < 0) {
+        FILE *f = fopen(NX2_F("padtrace"), "rb");
+        trace_pad = f != NULL;
+        if (f) fclose(f);
+    }
 #define STYLE(n, kind) \
     if (!strcmp(name, "_ZN2nn3hid12GetNpadStateEPNS0_" kind "ERKj")) { \
         real_pad##n = nx2_symbol(name); \
@@ -191,6 +214,10 @@ static void *hud_pad(const char *name) {
     STYLE(0, "16NpadFullKeyState")
     STYLE(1, "16NpadJoyDualState")
     STYLE(3, "17NpadHandheldState")
+    if (trace_pad) {
+        STYLE(2, "16NpadJoyLeftState")
+        STYLE(4, "17NpadJoyRightState")
+    }
 #undef STYLE
     return NULL;
 }
@@ -791,6 +818,11 @@ void *nx2_override(const char *name) {
         if (v) return v;
         v = nx2_mic_override(name);  // (a microphone stream the game never opened: answered as stopped; mic.c)
         if (v) return v;
+#ifdef NX2_LOADER
+        extern void *nx2_streamout_override(const char *);
+        v = nx2_streamout_override(name);
+        if (v) return v;
+#endif
     }
     static const struct {
         const char *name;
