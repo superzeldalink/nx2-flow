@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// How loud a Switch 2 game plays. A game started over a Switch title was reported to play quietly: the console's volume had to be
-// all the way up (report, 2026-12-10). What is known: the game's SDK reaches the console's own audio renderer (aud:u is refused,
-// the session of audren:u it is given instead is the same service, svc.c), as the process of the title it was started over; and a
-// Switch 2 game asks things of it a Switch game doesn't (which device plays, how many channels it has, a "device output volume
-// auto tune mode" that it turns on, a volume for each device by name). What the service answers, and what the game then sets, was
-// in no log. So:
-//   - what a game asks about its output and what it is told is said in the log (a few lines of each kind): the next log says
-//     whether a device's volume, the channels or the mode is where the level goes;
-//   - game.cfg's "volume" (a percentage, 100 when it isn't there: the menu's Advanced options, "Volume boost") is applied to
-//     what the game plays: to the volume of the audio renderer's final mix (whatever the game sets there, times it), and to
-//     the samples of an AudioOut (a game that mixes its own sound, as one made with Unity does), held to what 16 bits take.
-//     Above 100 the loudest passages can be cut off at the top (the mix has no more room than its samples): it is a remedy, and
-//     off unless asked for.
-// These run on the game's threads: no host library in them (the settings are read where the imports are bound, on the port's own).
+// Keep device tuning and applet balance under game control. Read host levels once
+// when imports are bound; the wrappers on game threads call only the game's SDK.
+// Only an explicit game.cfg volume other than 100 scales the final mix and AudioOut PCM.
 #if defined(__SWITCH2__) && defined(NX2_LOADER)
 #include <switch.h>
 
@@ -45,6 +34,8 @@ static int (*r_out_channels)(const void *), (*r_out_rate)(const void *);
 static u64 (*r_buffer_room)(const void *);
 
 static u32 percent = 100;
+static u64 (*r_get_balance)(float *, float *);
+static u64 (*r_set_balance)(float, float);
 static float gain(void) {
     return (float)percent / 100.0f;
 }
@@ -60,6 +51,53 @@ static const char *shown(const char *name, char *to, u32 room) {
 }
 static int few(int *said, int most) {
     return __atomic_fetch_add(said, 1, __ATOMIC_RELAXED) < most;
+}
+
+// Loader thread only. A six-channel renderer can still feed a stereo output.
+// Query the applet and device independently, without writing system settings.
+static void host_levels(void) {
+    float main = 0, library = 0, master = 0;
+    Service *ctl = appletGetServiceSession_AudioController();
+    if (ctl && serviceIsActive(ctl)) {
+        Result rc = appletGetExpectedMasterVolume(&main, &library);
+        if (R_SUCCEEDED(rc))
+            nx2_log("[audio-check] expected applet volume /1000: main %u, library %u\n", thousandths(main), thousandths(library));
+        else nx2_log("[audio-check] expected applet volume unavailable: %x\n", (u64)rc);
+    } else nx2_log("[audio-check] no host audio controller\n");
+    Result rc = audctlInitialize();
+    if (R_FAILED(rc)) {
+        nx2_log("[audio-check] audio controls unavailable: %x\n", (u64)rc);
+        return;
+    }
+    rc = audctlGetSystemOutputMasterVolume(&master);
+    if (R_SUCCEEDED(rc)) nx2_log("[audio-check] system master %u/1000\n", thousandths(master));
+    else nx2_log("[audio-check] system master unavailable: %x\n", (u64)rc);
+    AudioTarget target = AudioTarget_Invalid;
+    rc = audctlGetActiveOutputTarget(&target);
+    if (R_SUCCEEDED(rc) && target != AudioTarget_Invalid) {
+        AudioOutputMode mode = AudioOutputMode_Invalid;
+        s32 level = -1, max = -1;
+        Result mr = audctlGetAudioOutputMode(&mode, target);
+        Result lr = audctlGetTargetVolume(&level, target);
+        Result xr = audctlGetTargetVolumeMax(&max);
+        nx2_log("[audio-check] target %u, mode %u (1 mono, 2 stereo, 3 surround, 4 auto), level %d/%d; results %x/%x/%x\n",
+                (u64)target, (u64)mode, (s64)level, (s64)max, (u64)mr, (u64)lr, (u64)xr);
+    } else nx2_log("[audio-check] active target unavailable: %x\n", (u64)rc);
+    audctlExit();
+}
+
+static u64 w_get_balance(float *main, float *library) {
+    static int said;
+    u64 result = r_get_balance(main, library);
+    if (main && library && few(&said, 8))
+        nx2_log("[audio-check] game read balance /1000: main %u, library %u\n", thousandths(*main), thousandths(*library));
+    return result;
+}
+static u64 w_set_balance(float main, float library) {
+    static int said;
+    if (few(&said, 8))
+        nx2_log("[audio-check] game requests balance /1000: main %u, library %u\n", thousandths(main), thousandths(library));
+    return r_set_balance(main, library);
 }
 
 static int list_said(const char *what, int (*real)(Name *, int), Name *names, int room, int *said) {
@@ -114,8 +152,10 @@ static float w_get_device(const Name *name) {
 }
 static void w_set_auto(int on) {
     static int said;
-    if (few(&said, 8)) nx2_log("[audio] the game turns the device output volume's auto tune mode %s\n", (on & 1) ? "on" : "off");
-    r_set_auto(on & 1);
+    r_set_auto(on);
+    if (few(&said, 8))
+        nx2_log("[audio-check] device auto tune: requested %d, read back %d\n",
+                (s64)(on & 1), r_is_auto ? (s64)(r_is_auto() & 1) : (s64)-1);
 }
 static int w_is_auto(void) {
     static int said;
@@ -128,6 +168,14 @@ static u32 w_add_sink(void *config, void *sink, void *mix, const s8 *input, int 
     const u32 rc = r_add_sink(config, sink, mix, input, count, name);
     char b[48];
     if (few(&said, 4)) nx2_log("[audio] the game's audio renderer plays to the device \"%s\" over %d channels (result %x)\n", shown(name, b, sizeof b), (s64)count, (u64)rc);
+    if (!rc && input && count > 0 && count <= 6) {
+        static int maps;
+        if (few(&maps, 4)) {
+            s64 ch[6] = {-1, -1, -1, -1, -1, -1};
+            for (int i = 0; i < count; ++i) ch[i] = input[i];
+            nx2_log("[audio-check] sink input indices: %d %d %d %d %d %d\n", ch[0], ch[1], ch[2], ch[3], ch[4], ch[5]);
+        }
+    }
     return rc;
 }
 // The final mix: all that the audio renderer plays passes through it, at a volume of the game's (1 when it sets none).
@@ -255,12 +303,25 @@ static void settings(void) {
     const u32 v = (u32)strtoul(said, NULL, 10);
     if (said[0] && v >= 25 && v <= 800) percent = v;
     else if (said[0]) nx2_log("[audio] game.cfg's volume=%s isn't a percentage from 25 to 800: left at 100\n", said);
+    nx2_log("[audio-check] gain %u percent; device auto tune: game control\n", (u64)percent);
+    host_levels();
     if (percent != 100)
         nx2_log("[audio] game.cfg says volume=%u: what the game plays is made %s by that much (its audio renderer's final mix, and the samples of "
                 "an AudioOut). Above 100 the loudest passages can be cut off at the top\n", (u64)percent, percent > 100 ? "louder" : "quieter");
 }
 
 void *nx2_volume_override(const char *name) {
+    if (!strcmp(name, "_ZN2nn2oe24GetExpectedVolumeBalanceEPfS1_") || !strcmp(name, "_ZN2nn2oe24SetExpectedVolumeBalanceEff")) {
+        settings();
+        void *real = nx2_symbol(name);
+        if (!real) return NULL;
+        if (strstr(name, "GetExpected")) {
+            r_get_balance = real;
+            return w_get_balance;
+        }
+        r_set_balance = real;
+        return w_set_balance;
+    }
     if (strncmp(name, "_ZN2nn5audio", 12)) return NULL;
     settings();
     static const struct {

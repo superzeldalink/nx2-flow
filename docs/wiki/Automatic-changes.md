@@ -85,9 +85,10 @@ tells the game the language chosen here instead: English unless you change it. "
 
 ## Volume boost
 
-Advanced options > **Volume boost** (game.cfg's `volume`, a percentage; off = 100). A Switch 2 game started over a Switch
-title was reported to play quietly. The loader multiplies the volume of the game's final mix (and the samples of a game that
-mixes its own sound) by this. Above 100 % the loudest moments can distort: it is a remedy, off unless you set it.
+By default the loader passes through the game's final mix and AudioOut samples at 100%.
+The game controls automatic device tuning and applet volume balance. No per-game file is needed.
 
-Whatever the setting, the log now has `[audio]` lines with what the game asks of the console's sound (device names, channels,
-volumes, the "auto tune" mode): send the log if a game is too quiet.
+**Advanced options → Volume boost** saves a percentage as `volume` in `game.cfg`.
+Choose **Off** (100%) to return to the default. Higher values can distort loud passages.
+If a game is quiet, include the `[audio]` and `[audio-check]` lines from `log.txt` when reporting it.
+They show the selected gain, output channels, tuning and available system volume readings.
