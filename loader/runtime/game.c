@@ -1585,6 +1585,9 @@ static void read_test(void) {
     if (two) fsFileClose(&second);
 }
 
+// When the unpack cache goes in the spare pages, lend.c must leave this much contiguous room for it.
+u64 nx2_spare_cache_need;
+
 // How far the loader's own stretch of memory has to reach for this game, as an address (0: as far as it does now). main.c asks
 // once the game is open, and gives the game what is past it.
 u64 nx2_game_room_end(void) {
@@ -1639,6 +1642,7 @@ u64 nx2_game_room_end(void) {
         u64 free_all = 0, free_largest = 0;
         big_left_of(&free_all, &free_largest, 1);
         if (free_largest >= cache + (32u << 20)) {
+            nx2_spare_cache_need = cache + (32u << 20);
             nx2_log("[game] the spare pages have %u MB free (%u MB in one piece): the %u MB of room for files and tables are not kept in the heap\n", free_all >> 20,
                     free_largest >> 20, cache >> 20);
             cache = 0;

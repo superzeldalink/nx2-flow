@@ -61,6 +61,18 @@ TextureHeap and a 1405 MiB graphics heap. The profile keeps this split on subseq
 launches and retains startup recovery. Older 6826 MiB installations keep their matching
 in-memory adjustments.
 
+With loader `civ7-2026-12-17` or later, the [PC preparation tool](https://github.com/superzeldalink/nx2-over-civ7/releases/tag/2026-12-17)
+can also make more room for models and dialogue. If you already use the 6962 MiB profile,
+you can update it by hand instead. In `/nx2-flow/0400486024dec000/`, create or replace
+these two plain text files without a `.txt` extension:
+
+| File | Contents | Effect |
+| --- | --- | --- |
+| `texhalf` | `512 release` | Return unused pages after reducing eligible textures. |
+| `lend` | `208` | Lend the game up to 208 MiB of spare pages while keeping room to unpack files. |
+
+Leave **Texture reduction** on **Auto**. Installing the loader alone does not write these files.
+
 If you use the PC preparation tool, run it again to update an older table. Its fixed
 profile includes `nofit` and `noheaps`. Remove any leftover `allocs` marker from the
 game folder when updating by hand. The in-game display works without heap profiling.

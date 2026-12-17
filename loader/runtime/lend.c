@@ -137,7 +137,10 @@ static void begin(void) {
     }
     u64 all = 0, largest = 0, second = 0;
     nx2_big_spare_left(&all, &largest, &second);
-    const u64 keep = second >= LEND_KEEP ? LEND_KEEP_LITTLE : LEND_KEEP;
+    // OoT's unpacked NUP needs only 36 MiB including the margin. Its second piece (92 MiB) can
+    // hold that by itself. Only a specific request may use the measured reserve instead of 120 MiB.
+    const int cache_fits = mb && nx2_spare_cache_need && second >= nx2_spare_cache_need;
+    const u64 keep = second >= LEND_KEEP || cache_fits ? LEND_KEEP_LITTLE : LEND_KEEP;
     const u64 can = largest > keep + (16ull << 20) ? largest - keep : 0;
     u64 want = mb ? mb << 20 : can;
     if (want > can) want = can;

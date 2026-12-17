@@ -110,6 +110,7 @@ void nx2_big_free(void *piece);
 void *nx2_big_alloc_heap(u64 size, int low);  // of the heap's stretch alone: what the loader service maps code from, what a stack is mapped from
 void nx2_big_spare(u64 at, u64 size);         // a stretch of the process's own spare code pages joins the large pieces' memory (spare.c)
 void nx2_big_spare_left(u64 *all, u64 *largest, u64 *second);  // what is free of the spare pages there, and its two largest pieces
+extern u64 nx2_spare_cache_need;  // contiguous bytes set aside by nx2_game_room_end, including its margin
 // spare.c: the pages of the process's own code that nothing uses (a Switch title's on a Switch 2), handed over by kaiHEN's loader service
 void nx2_spare_claim(void);              // at the start, before the game is opened
 int nx2_spare_code_want(u64 bytes);      // 1: a module of that size (image, bss, thunks) can be put in place there
