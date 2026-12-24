@@ -46,6 +46,7 @@ extern u32 nx2_game_cfg_mb;
 extern u32 nx2_told_mb, nx2_told_from;
 extern u32 nx2_told_learn;  // game.cfg's memory_learn=on: what a start that stood still learned is used (off by default)
 extern u32 nx2_shown;  // pictures the game has shown (nvnwatch.c)
+extern u64 nx2_read_longest;  // the longest read of the game's files since this was last taken, in microseconds << 24 | its KB (game.c)
 void nx2_told_ran_short(u32 rc);  // a mapping refused for lack of memory (svc.c)
 void nx2_mem_census(const char *when);
 void nx2_heaps_watch(void);               // heaps.c: the game's own heaps, measured as it runs (<folder>/heaps.txt)

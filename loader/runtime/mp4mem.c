@@ -2,7 +2,8 @@
 //
 // The game is made for some 8400 MB of heap and is told of some 6100 when the homebrew menu was started over a Switch title. It
 // takes all of it at its start, as one stretch, and shares it out itself. As a new game began (its menu's movie, the next one and
-// the first place all there) a piece of 2 MB couldn't be had, which the game doesn't check: it wrote to address 0 (2168-0002).
+// the first place all there) the upscaler's piece, some 123 MB, couldn't be had, which the game doesn't check: it wrote to address 0
+// (2168-0002).
 //
 // The process's spare code pages (spare.c) can't be joined to that stretch, but its allocator is an object with a table of
 // functions, and every piece is taken and given back through it. Here those functions are stood in for: a piece the game's heap has
@@ -11,7 +12,8 @@
 // Giving back: the game finds a piece's owner in a table by the megabyte (address less the heap's start), and with no owner there
 // asks the global object. The table is only as long as the heap, so it is replaced by one for every address, empty as it was.
 //
-// <folder>/mp4mem: "watch" only measures; a number is the smallest piece, in KB, that is tried in the spare pages first.
+// <folder>/mp4mem: "watch" only measures; a number is the smallest piece, in KB, that is tried in the spare pages first. What is
+// taken is kept count of with "watch" alone: it is work on the threads that draw, at the moments a piece is taken or given back.
 // These run on the game's threads: no C library but in nx2_mp4mem_start.
 #include <switch.h>
 
@@ -187,7 +189,7 @@ static void *alloc(void *self, u64 size, u64 align, u32 flags, u32 w4, void *x5)
     if (first_least && size >= first_least) p = lend(size, align);
     if (!p) p = real_alloc(self, size, align, flags, w4, x5);
     if (!p && !watch_only && !(flags & 0x40)) p = lend(size, align);
-    if (p && size < LARGE) return p;
+    if (p && (!watch_only || size < LARGE)) return p;
     const u32 by = in_main(back), up = frame && !((u64)frame & 7) ? in_main(frame[1]) : 0;
     if (p) {
         noted(p, size, by, up);
@@ -196,8 +198,9 @@ static void *alloc(void *self, u64 size, u64 align, u32 flags, u32 w4, void *x5)
         const u32 n = __atomic_add_fetch(&fails, 1, __ATOMIC_RELAXED);
         if (n <= 40 || !(n & (n - 1))) {
             nx2_log_async("[mp4mem] NO ROOM for %x bytes (align %x, flags %x), by main+%x < main+%x (%u so far)\n", size, align, (u64)flags, (u64)by, (u64)up, (u64)n);
-            said(self, n <= 4 || !(n & (n - 1)));
+            said(self, watch_only && (n <= 4 || !(n & (n - 1))));
         }
+        if (!watch_only) return p;
     }
     static u64 last;
     const u64 now = armGetSystemTick();
@@ -210,7 +213,7 @@ static void *alloc(void *self, u64 size, u64 align, u32 flags, u32 w4, void *x5)
     return p;
 }
 static u64 give(void *self, void *p) {
-    if (!((u64)p & 0xFFF)) unnoted(p);
+    if (watch_only && !((u64)p & 0xFFF)) unnoted(p);
     return lent((u64)p) ? give_back((u64)p) : real_free(self, p);
 }
 static u64 ask1(void *self, void *p) { return lent((u64)p) ? lent_size((u64)p) : real_ask1(self, p); }

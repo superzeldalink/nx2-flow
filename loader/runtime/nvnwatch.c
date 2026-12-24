@@ -111,6 +111,83 @@ void nx2_nvn_textures_said(void) {
     }
 }
 
+// A picture that came later than its screen could have shown it, and what it waited for: how long the window's next picture was
+// waited for since the last one (long: the graphics processor or the screen was late; short: the game's own thread was), and the
+// longest of the other calls to the driver, on any thread.
+static u64 late_wait, late_other;  // (ticks; the second's low 8 bits are which call)
+static void late_said(u64 gap, u32 n) {
+    static u64 usual, since;
+    static u32 lines;  // (at most 20 in ten seconds)
+    const u64 wait = __atomic_exchange_n(&late_wait, 0, __ATOMIC_RELAXED), other = __atomic_exchange_n(&late_other, 0, __ATOMIC_RELAXED);
+    const u64 us = armTicksToNs(gap) / 1000;
+    const u64 now = armGetSystemTick();
+    if (now - since > armGetSystemTickFreq() * 10) since = now, lines = 0;
+    if (usual && us > usual + usual / 2 && us > 12000 && lines < 20) {
+        lines++;
+        nx2_log_async("[nvn] picture %u came %u us after the last (as a rule %u): %u us of it waited for the window's; the longest other call %s, %u us\n", (u64)n, us, usual,
+                      armTicksToNs(wait) / 1000, other ? watched[other & 255].name : "none", armTicksToNs(other >> 8) / 1000);
+    }
+    usual = usual ? (usual * 15 + (us < 50000 ? us : 50000)) / 16 : us;
+}
+static void late_took(u32 k, u64 ticks) {
+    if (watched[k].shows) return;
+    if (!strcmp(watched[k].name, "nvnWindowAcquireTexture")) {
+        __atomic_add_fetch(&late_wait, ticks, __ATOMIC_RELAXED);
+        return;
+    }
+    if (!strcmp(watched[k].name, "nvnQueueFinish")) return;  // (a movie's thread waits in it for each of its pictures)
+    const u64 v = ticks << 8 | k;
+    u64 was = __atomic_load_n(&late_other, __ATOMIC_RELAXED);
+    while (v > was && !__atomic_compare_exchange_n(&late_other, &was, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+// A movie's own pictures: its player ends each with nvnQueueFinish on a queue of its own, while the game shows pictures at its own
+// rate whether or not the movie has a new one. How evenly they come is said for each 256 of them and as the movie's queue goes quiet,
+// with the longest read of the game's files meanwhile.
+enum { MOVIES = 16 };
+static struct {
+    u64 queue, last, longest;
+    u32 n, early, late, very_late;
+} movies[MOVIES];
+static u32 movies_lock;
+static void movie_said(u32 k) {
+    const u64 read = __atomic_exchange_n(&nx2_read_longest, 0, __ATOMIC_RELAXED);
+    nx2_log_async("[movie] %u pictures of the movie on queue %x: %u came within 12 ms of the last, %u after 21 to 29 ms, %u later still, the longest %u us; the longest read of the game's files %u us (%u KB)\n",
+                  (u64)movies[k].n, movies[k].queue, (u64)movies[k].early, (u64)movies[k].late, (u64)movies[k].very_late, armTicksToNs(movies[k].longest) / 1000, read >> 24, read & 0xFFFFFF);
+    movies[k].n = movies[k].early = movies[k].late = movies[k].very_late = 0, movies[k].longest = 0;
+}
+static void movie_picture(u64 queue) {
+    const u64 now = armGetSystemTick(), freq = armGetSystemTickFreq();
+    u32 spins = 0;
+    while (__atomic_exchange_n(&movies_lock, 1, __ATOMIC_ACQUIRE)) nx2_spin_backoff(&spins);
+    u32 at = 0;
+    for (u32 k = 0; k < MOVIES; k++) {
+        if (movies[k].queue == queue) {
+            at = k;
+            break;
+        }
+        if (movies[k].last < movies[at].last) at = k;
+    }
+    for (u32 k = 0; k < MOVIES; k++)  // (one that ended, or waits)
+        if (movies[k].n >= 16 && now - movies[k].last > freq) movie_said(k);
+    if (movies[at].queue != queue) {
+        memset(&movies[at], 0, sizeof movies[at]);
+        movies[at].queue = queue;
+    }
+    const u64 gap = now - movies[at].last;
+    if (movies[at].last && gap < freq) {
+        const u64 us = armTicksToNs(gap) / 1000;
+        movies[at].n++;
+        if (us < 12000) movies[at].early++;
+        else if (us > 29000) movies[at].very_late++;
+        else if (us > 21000) movies[at].late++;
+        if (gap > movies[at].longest) movies[at].longest = gap;
+    }
+    movies[at].last = now;
+    if (movies[at].n >= 256) movie_said(at);
+    __atomic_store_n(&movies_lock, 0, __ATOMIC_RELEASE);
+}
+
 static u64 called(u32 k, u64 a, u64 b, u64 c, u64 d, u64 back, u64 frame) {
     const u32 n = __atomic_add_fetch(&watched[k].calls, 1, __ATOMIC_RELAXED);
     mark(k, n, 0, a, b, 0);
@@ -123,13 +200,15 @@ static u64 called(u32 k, u64 a, u64 b, u64 c, u64 d, u64 back, u64 frame) {
         __atomic_add_fetch(&nx2_shown, 1, __ATOMIC_RELAXED);
         const u64 now = armGetSystemTick();
         if (shown_last && now - shown_last > shown_longest) shown_longest = now - shown_last;
+        if (shown_last) late_said(now - shown_last, n);
         shown_last = now;
     }
     if (watched[k].shows && !(n & 255)) {
         static u64 since;
         static u32 lines;
         const u64 now = armGetSystemTick();
-        if (since && lines++ < 400) {
+        // (past the first few hundred, the stretches with a picture that came late alone)
+        if (since && (lines++ < 400 || (lines < 4000 && armTicksToNs(shown_longest) > 12000000))) {
             const u64 ms = armTicksToNs(now - since) / 1000000;
             // (and how much of the memory for graphics in the program's name is in use, of what the started-over title has: a
             // game that ends as it loads a new place with this at its top ended for lack of it)
@@ -137,8 +216,8 @@ static u64 called(u32 k, u64 a, u64 b, u64 c, u64 d, u64 back, u64 frame) {
             svcGetInfo(&most, 31, CUR_PROCESS_HANDLE, 0), svcGetInfo(&held, 32, CUR_PROCESS_HANDLE, 0);
             nx2_log_async("[nvn] 256 pictures shown in %u ms: %u a second, the longest wait between two %u ms; memory for graphics: %u of %u MB in use\n", ms, ms ? 256000 / ms : 0,
                     armTicksToNs(shown_longest) / 1000000, held >> 20, most >> 20);
-            shown_longest = 0;
         }
+        shown_longest = 0;
         since = now;
     }
     const bool sampled = n <= 6 || (n & (n - 1)) == 0;
@@ -169,7 +248,10 @@ static u64 called(u32 k, u64 a, u64 b, u64 c, u64 d, u64 back, u64 frame) {
         nx2_hud_present((void *)a, (void *)b, (u32)c, shown_last);
     if (watched[k].hud_close) nx2_hud_close((void *)a);
 #endif
+    const u64 began = armGetSystemTick();
     const u64 r = watched[k].real(a, b, c, d);
+    late_took(k, armGetSystemTick() - began);
+    if (!strcmp(watched[k].name, "nvnQueueFinish")) movie_picture(a);
 #ifdef NX2_LOADER
     if (!nogpu && (r & 255) && watched[k].hud_open)
         nx2_hud_window(real_get, device_seen, (void *)a, (void *)b);

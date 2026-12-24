@@ -86,19 +86,20 @@ was chosen. The loader now does the following without any setting:
 - **Spare memory as a fallback.** When the game's heap has no room for a piece, it comes from about 130 MB of the loader's
   spare pages.
 - **A bug of the game's is worked around.** A list with room for three entries could get a fourth, written over other data.
-- **The main menu's movies are black.** This covers the movie behind the title screen and the one that starts when the menu
-  is left alone. The opening movie, the movie of a new game and the story's movies still play.
+- **The console's speaker tuning is on.** The game doesn't ask for the "auto tune" of the output volume, as other Switch 2
+  games do, and played more quietly. The loader turns it on for it.
 
 Drawbacks:
 
-- The main menu has no moving background and no idle movie. There is no setting to bring them back.
 - With less of the PAK files in memory, the game reads the card more often. How much this adds to loading isn't measured.
 - The code changes are for version 1.1.0 only. Another version runs without them.
 
 The game was played into its opening on a console, at 120 pictures a second, and to the start of play in the emulator with a
 console's memory. Later areas haven't been checked for memory.
 
-`noauto` leaves out the two code changes (the 384 MB and the list). It doesn't bring back the menu's movies. `patch-off` has no
+An empty file named `blackmenu` in the game's folder makes the main menu's movies black, should memory run short.
+
+`noauto` leaves out the two code changes (the 384 MB and the list). `patch-off` has no
 effect on this game: without these changes it doesn't get into a new game.
 
 ## Turning things off by hand

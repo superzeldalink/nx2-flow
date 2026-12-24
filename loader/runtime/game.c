@@ -1082,6 +1082,15 @@ static int unpacker_up;
 enum { PAK_HEADER = 128 << 10 };
 static int pak_headers;
 static volatile u32 asked_header;
+static u32 asked_left;  // (whoever asked has gone on with the part it wanted: the next to ask waits for the end; asking_lock's)
+// The file being unpacked now: its bytes up to `done` are as they will stay, and are read from here before the rest is there. A
+// PAK of 200 MB takes a second, and a game's menu stood still for it over a read near its start (Metroid Prime 4, 2026-12-24).
+static struct {
+    u32 rom, file;
+    u8 *bytes;
+    u64 done;
+    u32 held;
+} coming = {.file = NONE};
 static u8 *pak_reply;
 static void take(u32 *lock) {
     nx2_spin_lock(lock);
@@ -1170,6 +1179,10 @@ static void unpack_one(u32 rom_idx, u32 file) {
     if (!piece) piece = malloc(PIECE);
     if (!rc && (!z || !piece)) rc = 0x2EE202, why = "no memory for the decoder";
     if (!rc) {
+        take(&unpacked_lock);
+        coming.rom = rom_idx, coming.file = file, coming.bytes = out;
+        __atomic_store_n(&coming.done, 0, __ATOMIC_RELEASE);
+        give(&unpacked_lock);
         ZSTD_DCtx_reset(z, ZSTD_reset_session_only);
         ZSTD_DCtx_setParameter(z, ZSTD_d_stableOutBuffer, 1);
         ZSTD_outBuffer to = {out, e->size, 0};
@@ -1187,6 +1200,7 @@ static void unpack_one(u32 rom_idx, u32 file) {
                     rc = 0x2EE202, why = "its bytes are not what was packed (damaged)";
                     break;
                 }
+                __atomic_store_n(&coming.done, to.pos, __ATOMIC_RELEASE);
             }
             done += n;
         }
@@ -1204,8 +1218,14 @@ static void unpack_one(u32 rom_idx, u32 file) {
         }
         if (place >= 0) unpacked[place].rom = rom_idx, unpacked[place].file = file, unpacked[place].bytes = out, unpacked[place].size = e->size, unpacked[place].age = ++unpacked_clock, unpacked[place].held = 0, unpacked_total += e->size;
         else rc = 0x2EE202, why = "every unpacked file is being read";
+        coming.file = NONE;
+        give(&unpacked_lock);
+    } else {
+        take(&unpacked_lock);
+        coming.file = NONE;
         give(&unpacked_lock);
     }
+    while (__atomic_load_n(&coming.held, __ATOMIC_ACQUIRE)) svcSleepThread(50000);
     if (rc) {
         nx2_big_free(out);
         static u32 said;
@@ -1226,6 +1246,20 @@ static void unpacker_main(void *arg) {
         }
     }
 }
+// 1: read; -1: the file is being unpacked and isn't that far yet; 0: it isn't the one
+static int coming_read(u32 rom_idx, u32 file, u64 offset, u8 *to, u64 size) {
+    int r = 0;
+    take(&unpacked_lock);
+    const u8 *bytes = coming.bytes;
+    if (coming.file == file && coming.rom == rom_idx) r = offset + size <= __atomic_load_n(&coming.done, __ATOMIC_ACQUIRE) ? 1 : -1;
+    if (r > 0) __atomic_add_fetch(&coming.held, 1, __ATOMIC_ACQ_REL);
+    give(&unpacked_lock);
+    if (r > 0) {
+        memcpy(to, bytes + offset, size);
+        __atomic_sub_fetch(&coming.held, 1, __ATOMIC_RELEASE);
+    }
+    return r;
+}
 static u32 packed_read(u32 rom_idx, u32 file, u64 offset, u8 *to, u64 size) {
     for (int round = 0; round < 3; round++) {
         take(&unpacked_lock);
@@ -1243,7 +1277,15 @@ static u32 packed_read(u32 rom_idx, u32 file, u64 offset, u8 *to, u64 size) {
             return inside ? 0 : 0x2EE202;
         }
         if (!unpacker_up) return 0x2EE202;
+        int part;
+        while ((part = coming_read(rom_idx, file, offset, to, size)) < 0) svcSleepThread(100000);
+        if (part) return 0;
         take(&asking_lock);  // (one file asked for at a time; another thread may have asked for this one meanwhile: looked for again above)
+        if (asked_left) {
+            while (__atomic_load_n(&asked_state, __ATOMIC_ACQUIRE) != 2) svcSleepThread(100000);
+            asked_left = 0;
+            __atomic_store_n(&asked_state, 0, __ATOMIC_RELEASE);
+        }
         take(&unpacked_lock);
         int there = 0;
         for (int k = 0; k < UNPACKED && !there; k++) there = unpacked[k].file == file && unpacked[k].rom == rom_idx;
@@ -1255,7 +1297,14 @@ static u32 packed_read(u32 rom_idx, u32 file, u64 offset, u8 *to, u64 size) {
                            e->name_len >= 4 && !memcmp(e->name + e->name_len - 4, ".pak", 4);
             asked_rom = rom_idx, asked_file = file;
             __atomic_store_n(&asked_state, 1, __ATOMIC_RELEASE);
-            while (__atomic_load_n(&asked_state, __ATOMIC_ACQUIRE) != 2) svcSleepThread(100000);
+            while (__atomic_load_n(&asked_state, __ATOMIC_ACQUIRE) != 2) {
+                if (coming_read(rom_idx, file, offset, to, size) > 0) {
+                    asked_left = 1;
+                    give(&asking_lock);
+                    return 0;
+                }
+                svcSleepThread(100000);
+            }
             rc = asked_rc;
             if (asked_header && !rc) {
                 memcpy(to, pak_reply, size);
@@ -1373,7 +1422,15 @@ static u32 rom_image_read_now(u32 which, u64 offset, u8 *to, u64 size, u64 *got)
     }
     return 0;
 }
-u32 nx2_game_rom_read(u64 offset, u8 *to, u64 size, u64 *got) { return rom_image_read(0, offset, to, size, got); }
+u64 nx2_read_longest;
+u32 nx2_game_rom_read(u64 offset, u8 *to, u64 size, u64 *got) {
+    const u64 began = armGetSystemTick();
+    const u32 rc = rom_image_read(0, offset, to, size, got);
+    const u64 v = armTicksToNs(armGetSystemTick() - began) / 1000 << 24 | (size >> 10 & 0xFFFFFF);
+    u64 was = __atomic_load_n(&nx2_read_longest, __ATOMIC_RELAXED);
+    while (v > was && !__atomic_compare_exchange_n(&nx2_read_longest, &was, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    return rc;
+}
 u32 nx2_game_aoc_read(u32 which, u64 offset, u8 *to, u64 size, u64 *got) {
     return which + 1 < rom_count ? rom_image_read(which + 1, offset, to, size, got) : 0x2EE202;
 }

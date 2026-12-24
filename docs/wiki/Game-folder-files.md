@@ -30,6 +30,7 @@ list of tested games, are in [nx2-over-civ7](https://github.com/superzeldalink/n
 | `lazy` | An experiment: the game's heap gets memory only when it is first touched. The retail kernel ends a program at such a fault, so this doesn't work on a console. Off unless this file exists. |
 | `pakheaders` | Metroid Prime 4 1.1.0: the start of each PAK file is read 128 KB at a time and kept, for the many small reads the game makes there as it starts. |
 | `bounce` | Reads that go straight into the game's memory go through a buffer of the loader's first. A try against a crash; it wasn't the cause. |
+| `blackmenu` | Metroid Prime 4 1.1.0: black in place of the main menu's two movies, which saves about 70 MB of the game's memory for each. An empty file. |
 | `mp4mem` | Metroid Prime 4 1.1.0: `watch` only logs how much memory the game's large pieces take and lends nothing. A number is the smallest piece, in KB, that is put in the spare pages first. Without the file, the spare pages are used only when the game's heap is full. |
 | `romtrace` | Logs samples of the reads of the game's files, 25 a second at most, with their results. |
 | `slowread` | For the PC (emulator) only. `<MB per second> <microseconds per read>` makes each read of the game's files as slow as on a console's card. |
