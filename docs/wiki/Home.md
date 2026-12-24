@@ -27,8 +27,8 @@ WiiFlow, and starts them.
 - Plays sounds as you use it; a style of your own can bring its own sounds and music.
 - Keeps games in folders: in the arranged grid styles, make a folder in an empty place and drop games on it.
 - Starts a game through **kaiHEN's LayeredFS**: the game runs in place of a title installed on the console, with its own code
-  and graphics. This is the default way.
-- Can still start a NUP file with its own **game loader** (`nx2-game.nro`), the earlier way.
+  and graphics. Game folders, NSP and XCI files start this way.
+- Starts a NUP file with its own **game loader** (`nx2-game.nro`), the default way for NUP files.
 - Unpacks NUP, NSP and XCI files into game folders for LayeredFS, once, when you first start them.
 - Keeps each game's options: mods, slots of saved data, the title it runs in place of, and more.
 - Backs up the game card in the slot, to an XCI file or straight to a game folder.

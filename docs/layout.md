@@ -50,8 +50,9 @@ Two homebrew programs for a Switch 2, both in one folder of the card so that the
 
 kaiHEN 20261128.1 and later serve a game's code and files from the card in place of a title installed on the console (its
 LayeredFS: `sdmc:/kaihen/contents/<title's folder>/`). A game started that way runs with its own code, graphics driver and shaders,
-as on its own console. It is how games start by default (menu.cfg's `start`); a kaiHEN without LayeredFS (its protocol below 13,
-or LayeredFS off) starts NUP files with the game loader as before, and says so.
+as on its own console. Game folders, NSP and XCI files always start this way, NUP files only when menu.cfg's or game.cfg's
+`start` is `layered`; a kaiHEN without LayeredFS (its protocol below 13, or LayeredFS off) starts NUP files with the game loader
+all the same, and says so.
 
 The game is to be a **game folder**:
 
@@ -124,7 +125,8 @@ its slot and the title's own put back.
 | key | meaning |
 |---|---|
 | `games` | the folder the games are in (`/nx2-flow/games` when absent) |
-| `start` | `loader`: games start with the game loader; anything else: through kaiHEN's LayeredFS when it has it |
+| `start` | `layered`: NUP files start through kaiHEN's LayeredFS when it has it; anything else: with the game loader |
+| `defaults` | `2`, written by the menu. When it is absent the menu sets `start` to `loader` and `game_diagnostics` to `off` once, as a card from before these became the defaults holds the old ones |
 | `whole` | `off`: a game started through LayeredFS has its `romfs.bin` laid over the title's files one by one, unless its game.cfg says otherwise (below); anything else: served as its whole RomFS |
 | `style` | how the games stand on the shelf, by name (`Showroom` when absent) |
 | `covers` | `hidden`: every game shows its own icon; anything else: covers are shown |
@@ -136,7 +138,7 @@ its slot and the title's own put back.
 | `transfer_rcvbuf_kb` | the receiving socket's own buffer, in KB (64 to 2048; 256 when absent) |
 | `split` | MB: a file the receiver is sent that is larger than this is written in parts of this size (`Name.001`, `Name.002`, ...). Absent: a file is written whole, and in parts of just under 4 GB only where the card can't take it whole |
 | `texture_reduction` | `auto` (default) follows game profiles and existing `texhalf` files. `on` enables runtime reduction for supported textures. `off` disables it even for profiles that rely on it. The game loader reads this at launch. |
-| `game_diagnostics` | `on` (default) or `off`. The setting controls initial visibility on the game loader's watched native NVN path. |
+| `game_diagnostics` | `on` or `off` (default). The setting controls initial visibility on the game loader's watched native NVN path. |
 
 In a supported game hold ZL, ZR and both stick clicks on the same controller for two seconds. Release before toggling again. This leaves the next launch setting alone. The game still receives the buttons.
 

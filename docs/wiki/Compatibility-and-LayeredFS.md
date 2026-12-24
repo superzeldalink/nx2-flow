@@ -15,7 +15,7 @@ can go wrong, and how to recover.
 | The game runs as | the title the homebrew menu was opened over (the "host") | an installed title (the "donor") |
 | Saves | in `/nx2-flow/<title id>/save/` or `saves/<slot>/` | swapped into the donor's saves while it runs; kept in `lfs-save/` and `lfs-saves/<slot>/` |
 | Needs | the game loader on the card | kaiHEN 20261128.1 or later, with LayeredFS working |
-| Default | only when LayeredFS can't be used, or when set | yes, since 0.3.0 |
+| Default | for NUP files | for game folders, NSP and XCI files (for NUP files when set) |
 
 ## 1. The game loader
 
@@ -162,7 +162,7 @@ from HOME for the console to know it).
 
 ## How the menu picks the way
 
-- **Settings (−) > Start games**: *Through LayeredFS* (the default) or *With the game loader*. Stored as `start` in
+- **Settings (−) > Start games**: *With the game loader* (the default) or *Through LayeredFS*. Stored as `start` in
   `/nx2-flow/menu.cfg`.
 - **A game's options (Y) > Start**: *As the menu says*, *Through LayeredFS*, or *With the game loader*. Stored as `start` in the
   game's `game.cfg`. Only a NUP file has this choice.

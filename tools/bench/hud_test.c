@@ -6,6 +6,7 @@
 #include "../../loader/runtime/hud.c"
 _Alignas(4096) u8 nx2_launch_scratch[960 * 1024];
 u32 nx2_hdr_mode = 2, nx2_rumble_mode = 2;
+u64 nx2_game_title_id;
 static int submitted, fences, flushed, waited, timeout;
 void nx2_log(const char *fmt, ...) { (void)fmt; }
 void nx2_log_async(const char *fmt, ...) { (void)fmt; }
@@ -28,10 +29,16 @@ static int poll(const void *sync, u64 duration) {
 }
 int main(void) {
     nx2_hud_start();
-    assert(nx2_hud_visible);
+    assert(!nx2_hud_visible);
     mkdir("sdmc:", 0700);
     mkdir("sdmc:/nx2-flow", 0700);
     FILE *f = fopen("sdmc:/nx2-flow/menu.cfg", "wx");
+    assert(f);
+    fputs("game_diagnostics = on\r\n", f);
+    fclose(f);
+    nx2_hud_start();
+    assert(nx2_hud_visible);
+    f = fopen("sdmc:/nx2-flow/menu.cfg", "w");
     assert(f);
     fputs("game_diagnostics = off\r\n", f);
     fclose(f);

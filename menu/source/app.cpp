@@ -408,7 +408,14 @@ void App::NoteCard(bool ask) {
 }
 
 void App::LoadSettings() {
-    const Settings cfg = ReadSettings(kMenuCfg);
+    Settings cfg = ReadSettings(kMenuCfg);
+    // Every key is written on a save, so a card from before these two defaults changed holds the old ones: moved over once.
+    if (Value(cfg, "defaults") != "2") {
+        cfg["start"] = "loader";
+        cfg["game_diagnostics"] = "off";
+        cfg["defaults"] = "2";
+        WriteSettings(kMenuCfg, cfg);
+    }
     if (const std::string v = Value(cfg, "games"); !v.empty()) {
         games_folder = v;
         while (games_folder.size() > 1 && games_folder.back() == '/') {
@@ -422,7 +429,7 @@ void App::LoadSettings() {
         styles_off.insert(list.substr(0, comma));
         list = comma == std::string::npos ? std::string{} : list.substr(comma + 1);
     }
-    start_layered = Value(cfg, "start") != "loader";
+    start_layered = Value(cfg, "start") == "layered";
     source_usb = Value(cfg, "source") == "usb";
     source_pc = Value(cfg, "source") == "pc";
     pc_host = Value(cfg, "pc_host");
@@ -435,7 +442,7 @@ void App::LoadSettings() {
     endless = Value(cfg, "endless") != "off";
     show_labels = Value(cfg, "labels") != "off";
     progress_screens = Value(cfg, "progress") != "off";
-    game_diagnostics = Value(cfg, "game_diagnostics") != "off";
+    game_diagnostics = Value(cfg, "game_diagnostics") == "on";
     texture_reduction = Value(cfg, "texture_reduction");
     if (texture_reduction != "on" && texture_reduction != "off") texture_reduction = "auto";
     unpack_keep = Value(cfg, "unpack_keep") == "on";
@@ -460,6 +467,7 @@ void App::LoadSettings() {
 
 void App::SaveSettings() {
     Settings cfg = ReadSettings(kMenuCfg); // (a key this version doesn't know is kept)
+    cfg["defaults"] = "2"; // (see LoadSettings)
     cfg["games"] = games_folder;
     cfg["start"] = start_layered ? "layered" : "loader";
     cfg["source"] = source_pc ? "pc" : source_usb ? "usb" : "sd";

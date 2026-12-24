@@ -7,7 +7,7 @@
 #include <switch.h>
 #include "nx2.h"
 
-u32 nx2_hud_visible = 1;
+u32 nx2_hud_visible;
 static u32 tracking, changing;
 static u64 held, last;
 static u32 owner, latched;
@@ -94,13 +94,13 @@ _Static_assert(WIDTH * HEIGHT * 4 * sizeof(u32) <= PIXELS, "strip size");
 
 void nx2_hud_start(void) {
     memset(&hud, 0, sizeof hud);
-    nx2_hud_visible = 1;
+    nx2_hud_visible = 0;
     FILE *f = fopen("sdmc:/nx2-flow/menu.cfg", "rb");
     if (f) {
         char line[256];
         while (fgets(line, sizeof line, f)) {
             char value[8];
-            if (sscanf(line, " game_diagnostics = %7s", value) == 1) nx2_hud_visible = strcmp(value, "off") != 0;
+            if (sscanf(line, " game_diagnostics = %7s", value) == 1) nx2_hud_visible = !strcmp(value, "on");
         }
         fclose(f);
     }

@@ -4,7 +4,7 @@
 
 - **A Switch 2 that runs kaiHEN.** kaiHEN is not part of nx2-flow. Set it up with kaiHEN's own pages:
   <https://ouncebrew.github.io/kaihensite/>.
-- **kaiHEN 20261128.1 or later** to start games through LayeredFS (the default way). With an older kaiHEN, or with its
+- **kaiHEN 20261128.1 or later** to start games through LayeredFS (game folders, NSP and XCI files). With an older kaiHEN, or with its
   LayeredFS turned off, only NUP files start, with the game loader. The menu says so when it opens.
 - **An SD card** with room for your games. A game can take several GB.
   - **exFAT** is best. On FAT32, a game folder's `romfs.bin` of 4 GB or more is written as a folder of parts (kaiHEN 20261201 or later; not tried on a FAT32 card yet).
@@ -43,7 +43,7 @@ The host matters for games started with the game loader. For games started throu
 
 | On the card | What it is | How it starts |
 |---|---|---|
-| `Game.nup` | A NUP file (whole, or in parts) | Unpacked once into a game folder, then through LayeredFS. Or with the game loader. |
+| `Game.nup` | A NUP file (whole, or in parts) | With the game loader. Or, when set, unpacked once into a game folder, then through LayeredFS. |
 | `Game.nsp` | An NSP file (a Switch game), with its update's NSP beside it if you have one | Unpacked once with `/switch/prod.keys`, then through LayeredFS. |
 | `Game.xci` | A game card's dump | Unpacked once with `/switch/prod.keys`, then through LayeredFS. A card of several games asks which one. |
 | `Game/` with `exefs/` and `romfs.bin` | A game folder | Through LayeredFS, as it is. |
