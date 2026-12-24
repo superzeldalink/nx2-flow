@@ -3,6 +3,7 @@
 #include <malloc.h>
 #include <switch.h>
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -30,6 +31,8 @@ static volatile u64 flushed;   // bytes on the card (the writer's)
 static volatile int waiting;   // the game has started: a line's caller waits until the card has it
 static int never_wait;         // <folder>/nowait: a line's caller never waits (a game that plays: the last lines before a fault may be lost)
 static Thread writer;
+
+static bool can_call_kernel(void) { return !*(const volatile u16 *)((const u8 *)armGetTls() + 0x100); }
 
 static void put(char *line, int *n, char c) {
     if (*n < 510) line[(*n)++] = c;
@@ -82,7 +85,7 @@ static void write_log(int wait_for_card, const char *fmt, va_list ap) {
     // A thread of the game's in a stretch where its SDK has said it isn't to be taken off its core (the count in the thread's own
     // area, at 0x100; tools/relink.py, NOT_ASKED) may make no system call: the kernel ends the program for one. The line is in the
     // ring, and the writer thread has it on the card in its own time.
-    if (*(const volatile u16 *)((const u8 *)armGetTls() + 0x100)) return;
+    if (!can_call_kernel()) return;
     svcOutputDebugString(line, (u64)n);
     // With the game running, the line is on the card before its caller goes on: a fault ends the program at once on a Switch 2, and
     // the lines of the 50 ms before it were lost with it. (Only system calls here: the writer thread does the writing.)
@@ -137,6 +140,7 @@ void nx2_log_flush(void) { flush(); }
 // through the same wrapper, round and round. A game whose SDK ended it stayed on a black screen in place of closing; reports,
 // 2026-11-26.)
 void nx2_log_settle(void) {
+    if (!can_call_kernel()) return;  // a fault can arrive while the game's SDK has pinned this thread
     const u64 upto = __atomic_load_n(&ring_in, __ATOMIC_SEQ_CST);
     for (int k = 0; k < 500 && flushed < upto; k++) svcSleepThread(1000000);
 }
@@ -271,6 +275,23 @@ static void writer_main(void *arg) {
     }
 }
 
+static bool keep_previous(const char *current, const char *previous) {
+    struct stat st;
+    if (!stat(current, &st)) {
+        if (!S_ISREG(st.st_mode)) {
+            nx2_log("[log] %s isn't a file; it wasn't moved\n", current);
+            return false;
+        }
+        if (!rename(current, previous)) return true;
+        // The SD file system refuses to replace an existing destination.
+        if (errno == EEXIST && !unlink(previous) && !rename(current, previous)) return true;
+    } else if (errno == ENOENT) {
+        return false;
+    }
+    nx2_log("[log] couldn't move %s to %s (errno %d)\n", current, previous, (s64)errno);
+    return false;
+}
+
 void nx2_log_start(void) {
     mkdir("sdmc:/" NX2_TOOL, 0777);
 #ifdef NX2_LOADER
@@ -309,8 +330,16 @@ void nx2_log_start(void) {
         before = "[nx2] the run before this one was closed from outside (the HOME menu, or the console turned off)" "\n";
 #endif
     }
-    remove(NX2_F("log.prev.txt"));
-    rename(NX2_F("log.txt"), NX2_F("log.prev.txt"));
+    const bool kept_log = keep_previous(NX2_F("log.txt"), NX2_F("log.prev.txt"));
+#ifdef __SWITCH2__
+    // Do this even if the new run never gets as far as starting its recorder.
+    if (kept_log) {
+        keep_previous(NX2_F("recorder.dat"), NX2_F("recorder.prev.dat"));
+        keep_previous(NX2_F("regs.dat"), NX2_F("regs.prev.dat"));
+    }
+#else
+    (void)kept_log;
+#endif
     FILE *mark = fopen(NX2_F("running"), "wb");
     if (mark) {
         fprintf(mark, "%lld" "\n", (long long)time(NULL));

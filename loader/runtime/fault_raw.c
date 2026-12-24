@@ -2,13 +2,13 @@
 #include <switch.h>
 
 #include "nx2.h"
-void nx2_log(const char *fmt, ...);
 
 void nx2_fault_raw(u64 kind, const u64 *left, const u64 *frame) {
     static u32 told;
     if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) > 2) return;
     if (!left) {
-        nx2_log("[fault] kind %x, and nothing of the thread's registers\n", kind);
+        nx2_log_async("[fault] kind %x, and nothing of the thread's registers\n", kind);
+        nx2_log_settle();
         return;
     }
     // x0 to x8, the link register, the stack pointer, the program counter; then four words of 32 bits and the address touched
@@ -17,10 +17,12 @@ void nx2_fault_raw(u64 kind, const u64 *left, const u64 *frame) {
     const char *m1 = "?", *m2 = "?";
     u64 o1 = pc, o2 = lr & ((1ull << 39) - 1);
     nx2_where(pc, &m1, &o1), nx2_where(lr, &m2, &o2);
-    nx2_log("[fault] kind %x at %s+%x, called from %s+%x; the address touched %x (class %x); sp %x\n", kind, m1, o1, m2, o2, *(const u64 *)(tail + 4),
+    nx2_log_async("[fault] kind %x at %s+%x, called from %s+%x; the address touched %x (class %x); sp %x\n", kind, m1, o1, m2, o2, *(const u64 *)(tail + 4),
             (u64)tail[3], sp);
-    nx2_log("[fault]   x0 %x, x1 %x, x2 %x, x3 %x, x4 %x, x5 %x, x6 %x, x7 %x, x8 %x\n", left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7],
+    nx2_log_async("[fault]   x0 %x, x1 %x, x2 %x, x3 %x, x4 %x, x5 %x, x6 %x, x7 %x, x8 %x\n", left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7],
             left[8]);
+    // Keep the fault location even with nowait, before reading a stack that could itself be damaged.
+    nx2_log_settle();
     for (int k = 0; k < 20 && frame && !((u64)frame & 15) && (u64)frame >= sp && (u64)frame - sp < 0x400000; k++) {
         const char *m = "?";
         u64 o = frame[1] & ((1ull << 39) - 1);

@@ -141,9 +141,11 @@ static u64 called(u32 k, u64 a, u64 b, u64 c, u64 d, u64 back, u64 frame) {
         }
         since = now;
     }
-    if (n <= 6 || (n & (n - 1)) == 0)
+    const bool sampled = n <= 6 || (n & (n - 1)) == 0;
+    const bool pool = !strcmp(watched[k].name, "nvnMemoryPoolInitialize");
+    if (sampled)
         nx2_log_async("[nvn] %s, call %u (%x, %x, %x, %x)%s\n", watched[k].name, (u64)n, a, b, c, d, watched[k].held ? ": not done (<folder>/nogpu)" : "");
-    if (!strcmp(watched[k].name, "nvnMemoryPoolInitialize") && nx2_ipclog) {
+    if (pool && nx2_ipclog) {
         const u64 *w = (const u64 *)b;
         nx2_log_async("[nvn] pool %u: builder %x %x %x %x %x %x\n", (u64)n, w[0], w[1], w[2], w[3], w[4], w[5]);
     }
@@ -174,7 +176,7 @@ static u64 called(u32 k, u64 a, u64 b, u64 c, u64 d, u64 back, u64 frame) {
 #endif
     if (nx2_nvnlock && !--depth) __atomic_store_n(&owner, 0, __ATOMIC_RELEASE);
     mark(k, n, 1, a, b, r);
-    if (n <= 6) nx2_log_async("[nvn] %s, call %u: back (%x)\n", watched[k].name, (u64)n, r);
+    if (n <= 6 || (pool && sampled)) nx2_log_async("[nvn] %s, call %u: back (%x)\n", watched[k].name, (u64)n, r);
     if ((r & 0xFF) && !strcmp(watched[k].name, "nvnTextureInitialize")) texture_seen(a, b, back, frame);
     // (the functions that make something answer whether they could: one that couldn't is always said, with what it was asked)
     if (!(r & 0xFF) && strstr(watched[k].name, "Initialize"))

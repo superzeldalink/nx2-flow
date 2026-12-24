@@ -475,7 +475,7 @@ void nx2_recorder_start(void) {
     snprintf(p, sizeof p, "%s", path);
     Result rc = fs ? 0 : 1;
     if (fs) {
-        fsFsDeleteFile(fs, p);
+        // log.c moved the previous capture. If it couldn't, leave the old file in place.
         rc = fsFsCreateFile(fs, p, FILE_BYTES, 0);
         if (R_SUCCEEDED(rc)) rc = fsFsOpenFile(fs, p, FsOpenMode_Write, &file);
     }
@@ -488,7 +488,6 @@ void nx2_recorder_start(void) {
         if (!strncmp(rp, "sdmc:", 5)) rp += 5;
         char q[FS_MAX_PATH];
         snprintf(q, sizeof q, "%s", rp);
-        fsFsDeleteFile(fs, q);
         Result r2 = fsFsCreateFile(fs, q, REGS_BYTES, 0);
         if (R_SUCCEEDED(r2)) r2 = fsFsOpenFile(fs, q, FsOpenMode_Write, &regs_file);
         if (R_FAILED(r2)) {
@@ -513,9 +512,9 @@ void nx2_recorder_start(void) {
         return;
     }
     nx2_log("[recorder] <folder>/recorder is there: every %u ms, where each of the game's threads that ran is (%s), and the graphics "
-            "calls, go to recorder.dat; its thread is on %s\n", (u64)(EVERY_US / 1000),
+            "calls, go to recorder.dat; its thread is on %s; start tick %x\n", (u64)(EVERY_US / 1000),
             ticks_ok ? "the kernel says which ran" : "the kernel doesn't say which ran: every thread, every 50 ms",
-            core == 3 ? "core 3 at priority 28" : "the default core at priority 44");
+            core == 3 ? "core 3 at priority 28" : "the default core at priority 44", start);
 }
 #else
 void nx2_recorder_start(void) {}

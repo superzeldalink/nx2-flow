@@ -1035,6 +1035,17 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
     const int gpu_event = nx2_compat && type == 28 && (rd32(m + 4) & 0x3FF) == 1 && starts(who, "appletOE.");
     const u32 gpu_event_number = rd32(m + 8);
     for (u32 k = 0; (gpu_103 || gpu_104) && k < 0x20; k++) gpu_asked[k] = m[k];
+
+    // The Edition's startup log had these save requests just before it stopped. Pair the sends with their replies.
+    u32 save_trace = 0;
+    if ((save == 2 || save == 5) && (cmd == 7 || cmd == 8) && nx2_game_title_id == 0x040019a01e2f2001ULL) {
+        static u32 save_requests;
+        save_trace = __atomic_add_fetch(&save_requests, 1, __ATOMIC_RELAXED);
+        if (save_trace <= 24)
+            nx2_log_async("[save] request %u, command %u: sent\n", (u64)save_trace, (u64)cmd);
+        else
+            save_trace = 0;
+    }
 #endif
     u32 rc = forced ? 0 : svcSendSyncRequest(h);
 #if defined(__SWITCH2__) && defined(NX2_LOADER)
@@ -1153,6 +1164,14 @@ static void send_sync(u64 *r, const char *module, u64 off, int log) {
 #endif
     const u8 *a = q ? payload(m, "SFCO") : NULL;
     u32 result = a ? rd32(a + 8) : (!q && type >= 16 ? short_result(m) : 0), got = rc ? 0 : answer_handle(m);
+#if defined(__SWITCH2__) && defined(NX2_LOADER)
+    if (save_trace) {
+        if (!rc && a)
+            nx2_log_async("[save] request %u, command %u: back (service result %x)\n", (u64)save_trace, (u64)cmd, (u64)result);
+        else
+            nx2_log_async("[save] request %u, command %u: back (kernel result %x, no service reply)\n", (u64)save_trace, (u64)cmd, (u64)rc);
+    }
+#endif
     if (is_bcat && !rc && bcat_req_ok && (bcat_req.type == 4 || bcat_req.type == 6) && bcat_req.has_sfci) {
         if (nx2_bcat_is_sync_cmd(bcat_req.cmd) && nx2_bcat_is_offline_donor_error(result)) {
             u32 bid = 0;

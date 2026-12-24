@@ -66,16 +66,23 @@ void nx2_heaps_short(u64 mapped) {
     __atomic_store_n(&short_mapped, mapped ? mapped : 1, __ATOMIC_RELEASE);
 }
 
-static u64 ok_lo, ok_hi;  // (the stretch the kernel last said can be read)
-static int can(u64 at, u64 n) {
-    if (at >= ok_lo && at + n <= ok_hi) return 1;
-    if (at < lo || at + n > hi) return 0;
+static int readable_until(u64 at, u64 limit, u64 *end) {
+    if (limit > hi) limit = hi;
+    *end = limit;
+    if (at < lo || at >= limit) return 0;
     MemoryInfo mi;
     u32 pi;
     if (R_FAILED(svcQueryMemory(&mi, &pi, at))) return 0;
-    if ((mi.type & 0xFF) != MemType_Heap || !(mi.perm & Perm_R) || (mi.attr & MemAttr_IsUncached)) return 0;
-    ok_lo = mi.addr, ok_hi = mi.addr + mi.size;
-    return at + n <= ok_hi;
+    u64 r = mi.addr + mi.size;
+    if (r > limit) r = limit;
+    if (r <= at) return 0;
+    *end = r;
+    return at >= mi.addr && (mi.type & 0xFF) == MemType_Heap && (mi.perm & Perm_R) && !(mi.attr & MemAttr_IsUncached);
+}
+static int can(u64 at, u64 n) {
+    if (at < lo || at > hi || n > hi - at) return 0;
+    u64 end;
+    return readable_until(at, at + n, &end) && end == at + n;
 }
 static int rd(u64 at, u64 *v) {
     if ((at & 7) || !can(at, 8)) return 0;
@@ -86,13 +93,14 @@ static int rd(u64 at, u64 *v) {
 // (a name: wherever the game keeps it, its program's read-only data as a rule)
 static void name_read(u64 at, char *out) {
     out[0] = 0;
-    MemoryInfo mi;
-    u32 pi;
-    if (at < 0x10000 || R_FAILED(svcQueryMemory(&mi, &pi, at)) || !mi.type || !(mi.perm & Perm_R) || (mi.attr & MemAttr_IsUncached)) return;
-    const u64 end = mi.addr + mi.size;
     u32 k = 0;
-    for (; k < NAME - 1 && at + k < end; k++) {
-        const u8 c = *(const volatile u8 *)(at + k);
+    for (; k < NAME - 1; k++) {
+        const u64 pos = at + k;
+        MemoryInfo mi;
+        u32 pi;
+        if (pos < 0x10000 || R_FAILED(svcQueryMemory(&mi, &pi, pos)) || !mi.type || !(mi.perm & Perm_R) || (mi.attr & MemAttr_IsUncached)) break;
+        if (pos < mi.addr || pos - mi.addr >= mi.size) break;
+        const u8 c = *(const volatile u8 *)pos;
         if (!c) break;
         out[k] = c < 0x20 || c == 0x7F ? '?' : (char)c;
     }
@@ -110,15 +118,27 @@ static u64 root_find(u64 base, u64 size, u64 step) {
         u64 end = mi.addr + mi.size;
         if (end > base + size) end = base + size;
         if ((mi.type & 0xFF) == MemType_Heap && (mi.perm & Perm_R) && !(mi.attr & MemAttr_IsUncached)) {
-            for (u64 q = (p + step - 1) & ~(step - 1); q + 0x100 <= end; q += step) {
-                const volatile u64 *w = (const volatile u64 *)q;
-                if (w[5] != q || w[7]) continue;
-                const u64 sz = w[6];
-                if (sz < (64ull << 20) || sz > base + size - q) continue;
-                const char *m = "?";
-                u64 o = w[0];
-                if (!nx2_where(w[0], &m, &o)) continue;
-                if (sz > best_size) best = q, best_size = sz;
+            for (u64 q = (p + step - 1) & ~(step - 1); q + 0x100 <= end;) {
+                const u64 next = (q & ~0xFFFFFull) + 0x100000;
+                u64 probe_end = (next < end ? next : end) + 0x100;
+                if (probe_end > end) probe_end = end;
+                u64 r;
+                if (!readable_until(q, probe_end, &r)) {
+                    q = r;
+                    continue;
+                }
+                for (; q + 0x100 <= r && q < next && q < end; q += step) {
+                    const volatile u64 *w = (const volatile u64 *)q;
+                    if (w[5] != q || w[7]) continue;
+                    const u64 sz = w[6];
+                    if (sz < (64ull << 20) || sz > base + size - q) continue;
+                    const char *m = "?";
+                    u64 o = w[0];
+                    if (!nx2_where(w[0], &m, &o)) continue;
+                    if (sz > best_size) best = q, best_size = sz;
+                }
+                if (q < next && q < end) q = r;
+                else if (q > next && q < end) q = next;
             }
         }
         p = end;
@@ -197,20 +217,24 @@ static u64 zero_run(u64 from, u64 to) {
     for (u64 p = from; p < to;) {
         u64 end = (p & ~0xFFFFFull) + 0x100000;
         if (end > to) end = to;
-        ok_lo = ok_hi = 0;
         if (!(p & 0xFFFFFF)) svcSleepThread(0);  // (each 16 MB: a thread of the game's that waits for this core goes first)
-        if (!can(p, end - p)) {
-            run = 0, p = end;
-            continue;
-        }
-        for (u64 q = p; q < end; q += 0x1000) {
-            const volatile u64 *v = (const volatile u64 *)q;
-            u32 k = 0;
-            while (k < 512 && !v[k]) k++;
-            if (k < 512)
-                run = 0;
-            else if ((run += 0x1000) > best)
-                best = run;
+        for (u64 q = p; q < end;) {
+            u64 chunk_end = (q & ~0xFFFFFull) + 0x100000;
+            if (chunk_end > end) chunk_end = end;
+            u64 r;
+            if (!readable_until(q, chunk_end, &r)) {
+                run = 0, q = r;
+                continue;
+            }
+            for (; q < r; q += 0x1000) {
+                const volatile u64 *v = (const volatile u64 *)q;
+                u32 k = 0;
+                while (k < 512 && !v[k]) k++;
+                if (k < 512)
+                    run = 0;
+                else if ((run += 0x1000) > best)
+                    best = run;
+            }
         }
         p = end;
     }
@@ -224,20 +248,25 @@ static u64 zero_pages(u64 from, u64 to) {
     for (u64 p = from; p < to;) {
         u64 end = (p & ~0xFFFFFull) + 0x100000;
         if (end > to) end = to;
-        ok_lo = ok_hi = 0;
         if (!(p & 0xFFFFFF)) svcSleepThread(0);
-        if (can(p, end - p)) {
-            for (u64 q = p; q < end; q += 0x1000) {
+        for (u64 q = p; q < end;) {
+            u64 chunk_end = (q & ~0xFFFFFull) + 0x100000;
+            if (chunk_end > end) chunk_end = end;
+            u64 r;
+            if (!readable_until(q, chunk_end, &r)) {
+                q = r;
+                continue;
+            }
+            for (; q < r; q += 0x1000) {
                 const volatile u64 *v = (const volatile u64 *)q;
                 u32 k = 0;
                 while (k < 512 && !v[k]) k++;
                 if (k == 512) zeros += 0x1000;
+                read += 0x1000;
             }
-            read += end - p;
         }
         p = end;
     }
-    ok_lo = ok_hi = 0;
     return read ? zeros : ~0ull;
 }
 
@@ -250,7 +279,6 @@ static void fresh_pass(void) {
         Heap *h = &heaps[i];
         if (h->gone || !h->exp) continue;
         u32 n = 0;
-        ok_lo = ok_hi = 0;
         if (!exp_look(h, at, size, &n)) continue;  // (its list as it is now, not as it was at the look)
         u64 best = 0;
         for (u32 k = 0; k < n; k++) {
@@ -263,7 +291,6 @@ static void fresh_pass(void) {
         if (best < h->fresh_least) h->fresh_least = best;
         h->checks++;
     }
-    ok_lo = ok_hi = 0;
     fresh_done++;
     fresh_ms = (u32)(armTicksToNs(armGetSystemTick() - start) / 1000000ull), fresh_mb = (u32)(read >> 20);
 }
@@ -329,7 +356,6 @@ static void look(void) {
     static u64 queue[HEAPS];
     static u32 depth[HEAPS];
     u32 head = 0, tail = 0, torn = 0;
-    ok_lo = ok_hi = 0;
     for (u32 k = 0; k < nheaps; k++) heaps[k].gone = 1;
     queue[tail] = root_at, depth[tail++] = 0;
     while (head < tail) {
@@ -564,15 +590,11 @@ static void run(void *arg) {
             root_at = tries < 30 ? root_find(base, size, 0x1000) : root_find(base, size < (256ull << 20) ? size : 256ull << 20, 8);
             if (root_at) break;
         }
-        if (tries >= 120) {
-            nx2_log("[heaps] no tree of heaps of the kind this reads was found in the game's heap (%u MB at %x) in two minutes: not looked for again\n", size >> 20, base);
-            __atomic_store_n(&thread_up, 0, __ATOMIC_RELEASE);  // (nothing waits for this thread at the game's end)
-            return;
-        }
+        if (tries == 120)
+            nx2_log("[heaps] no tree of heaps of the kind this reads was found in the game's heap (%u MB at %x) in two minutes: still looking each second\n", size >> 20, base);
     }
     {
         u64 w[12] = {0};
-        ok_lo = ok_hi = 0;
         for (u32 k = 0; k < 12; k++) rd(root_at + 8 * k, &w[k]);
         char name[NAME], vt[48];
         name_read(w[4], name);
