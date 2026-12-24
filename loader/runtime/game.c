@@ -99,7 +99,7 @@ static u32 nup_lock;
 // so many of the file's bytes, from a place in it: 0, or the file system's word for what went wrong
 // (called from game threads and the unpacker thread concurrently: raw CMIF + atomic spinlock, never libounce's SessionMgr/mutexLock)
 static u32 nup_read(u64 at, void *to, u64 size) {
-    return nx2_fs_read_parts(nup.parts, nup.nparts, &nup_lock, at, to, size);
+    return nx2_fs_read_parts(nup.parts, nup.nparts, &nup_lock, at, to, size, NULL);
 }
 static Nx2Lz4bCache lz4b_cache;
 static u32 lz4b_nup_read(void *ctx, u64 at, void *to, u64 size) {
@@ -1077,6 +1077,12 @@ static u32 unpacked_lock, asking_lock;
 static volatile u32 asked_rom, asked_file = NONE, asked_state, asked_rc;  // (state: 0 nothing asked, 1 asked, 2 done)
 static Thread unpacker;
 static int unpacker_up;
+// The Edition scans hundreds of PAK headers at startup. Keep this one-shot reply
+// separate from the whole-file cache. asking_lock protects it through the copy.
+enum { PAK_HEADER = 128 << 10 };
+static int pak_headers;
+static volatile u32 asked_header;
+static u8 *pak_reply;
 static void take(u32 *lock) {
     nx2_spin_lock(lock);
 }
@@ -1092,8 +1098,49 @@ static void room_said(const char *when) {
     if (spare_all) nx2_log("[game]   (%u MB of that are the process's own spare code pages, which are not the heap's; %u MB the heap's)\n", spare_all >> 20, nx2_big_size >> 20);
 }
 
+static int unpack_pak_header(const Ent *e) {
+    enum { INPUT = PAK_HEADER + 256 };
+    static ZSTD_DCtx *z;
+    static u8 *input;
+    if (!z) z = ZSTD_createDCtx();
+    if (!input) input = malloc(INPUT);
+    if (!pak_reply) pak_reply = malloc(PAK_HEADER);
+    if (!z || !input || !pak_reply) return 0;
+    // A bounded streaming window lets us stop mid-frame. Only a whole-file
+    // decode can check the frame's final checksum.
+    if (ZSTD_isError(ZSTD_DCtx_reset(z, ZSTD_reset_session_only)) ||
+        ZSTD_isError(ZSTD_DCtx_setParameter(z, ZSTD_d_windowLogMax, 21))) return 0;
+    ZSTD_outBuffer out = {pak_reply, PAK_HEADER, 0};
+    u64 done = 0;
+    while (out.pos < out.size && done < e->at2) {
+        const u64 n = e->at2 - done < INPUT ? e->at2 - done : INPUT;
+        if (nup_read(e->at + done, input, n)) return 0;
+        done += n;
+        ZSTD_inBuffer in = {input, n, 0};
+        while (in.pos < in.size && out.pos < out.size) {
+            const size_t left = ZSTD_decompressStream(z, &out, &in);
+            if (ZSTD_isError(left) || !left) return 0;
+        }
+    }
+    if (out.pos != out.size) return 0;
+    static u64 count, bytes, whole;
+    bytes += done, whole += e->at2;
+    if (++count == 1 || !(count % 50))
+        nx2_log("[rom] PAK headers: %u reads, %u KB read of %u MB packed\n", count, bytes >> 10, whole >> 20);
+    return 1;
+}
+
 static void unpack_one(u32 rom_idx, u32 file) {
     const Ent *e = &roms[rom_idx].files[file];
+    if (asked_header) {
+        if (unpack_pak_header(e)) {
+            asked_rc = 0;
+            return;
+        }
+        asked_header = 0;
+        static u32 fallbacks;
+        if (++fallbacks <= 3) nx2_log("[rom] PAK header unavailable; unpacking the whole file\n");
+    }
     const u64 kept_size = e->at2;
     u8 *out = NULL;
     u32 rc = 0, let_go = 0;
@@ -1203,10 +1250,19 @@ static u32 packed_read(u32 rom_idx, u32 file, u64 offset, u8 *to, u64 size) {
         give(&unpacked_lock);
         u32 rc = 0;
         if (!there) {
+            const Ent *e = &roms[rom_idx].files[file];
+            asked_header = pak_headers && !rom_idx && !offset && size == PAK_HEADER && e->size > PAK_HEADER &&
+                           e->name_len >= 4 && !memcmp(e->name + e->name_len - 4, ".pak", 4);
             asked_rom = rom_idx, asked_file = file;
             __atomic_store_n(&asked_state, 1, __ATOMIC_RELEASE);
             while (__atomic_load_n(&asked_state, __ATOMIC_ACQUIRE) != 2) svcSleepThread(100000);
             rc = asked_rc;
+            if (asked_header && !rc) {
+                memcpy(to, pak_reply, size);
+                __atomic_store_n(&asked_state, 0, __ATOMIC_RELEASE);
+                give(&asking_lock);
+                return 0;
+            }
             __atomic_store_n(&asked_state, 0, __ATOMIC_RELEASE);
         }
         give(&asking_lock);
@@ -1219,6 +1275,33 @@ static u32 packed_read(u32 rom_idx, u32 file, u64 offset, u8 *to, u64 size) {
 // speed. For the PC, where the emulated processor is slow and its reads fast: a console reads its card while the game runs at its
 // own speed (Bananza's loading thread in reads 60% of the time on the console, near none in the emulator; 2026-12-11).
 u32 nx2_slowread_mbps, nx2_slowread_us;
+static u8 *rom_read_staging;
+static u64 rom_trace_period, rom_trace_next;
+
+void nx2_game_read_init(void) {
+    if (nx2_bounce) {
+        rom_read_staging = nx2_big_alloc(NX2_FS_READ_CHUNK, 0);
+        nx2_log("[rom] <folder>/bounce: %s\n", rom_read_staging ? "staging direct NUP reads in loader memory" : "no staging memory; reading directly");
+    }
+    FILE *f = fopen(NX2_F("romtrace"), "rb");
+    if (f) {
+        fclose(f);
+        rom_trace_period = armGetSystemTickFreq() / 25;
+        nx2_log("[romtrace] sampling direct NUP read spans and results (at most 25 reads per second)\n");
+    }
+}
+
+static int trace_rom_read(u64 tick, u32 which, const Ent *e, u64 at, const u8 *to, u64 size) {
+    u64 next = __atomic_load_n(&rom_trace_next, __ATOMIC_RELAXED);
+    if (tick < next || !__atomic_compare_exchange_n(&rom_trace_next, &next, tick + rom_trace_period, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return 0;
+    char name[65];
+    const u32 len = e->name_len < sizeof name ? e->name_len : sizeof name - 1;
+    memcpy(name, e->name, len);
+    name[len] = 0;
+    nx2_log_async("[romtrace] %x begin: image %u, \"%s\"+%x, NUP %x, size %x, to %x\n", tick, (u64)which, name, at - e->at, at, size, (u64)to);
+    return 1;
+}
+
 static u32 rom_image_read_now(u32 which, u64 offset, u8 *to, u64 size, u64 *got);
 static u32 rom_image_read(u32 which, u64 offset, u8 *to, u64 size, u64 *got) {
     const u32 rc = rom_image_read_now(which, offset, to, size, got);
@@ -1257,9 +1340,13 @@ static u32 rom_image_read_now(u32 which, u64 offset, u8 *to, u64 size, u64 *got)
                 if (e->kind == 0) {
                     // (a read that takes very long is said, a few dozen times at most: a game that stops for a moment as it
                     // reads says here whether the card was what it waited for. Not every slow one: a line said is a wait too.)
+                    const u64 at = e->at + in - e->data;
                     const u64 began = armGetSystemTick();
-                    rc = nup_read(e->at + (in - e->data), to, take);
-                    const u64 ms = armTicksToNs(armGetSystemTick() - began) / 1000000;
+                    const int traced = rom_trace_period && trace_rom_read(began, which, e, at, to, take);
+                    rc = nx2_fs_read_parts(nup.parts, nup.nparts, &nup_lock, at, to, take, rom_read_staging);
+                    const u64 ended = armGetSystemTick();
+                    if (traced) nx2_log_async("[romtrace] %x end: tick %x, result %x\n", began, ended, (u64)rc);
+                    const u64 ms = armTicksToNs(ended - began) / 1000000;
                     {
                         extern u64 nx2_rom_reads, nx2_rom_kb, nx2_rom_ms;  // (peek.c: said every fifty looks, with <folder>/opens)
                         __atomic_fetch_add(&nx2_rom_reads, 1, __ATOMIC_RELAXED);
@@ -1268,7 +1355,7 @@ static u32 rom_image_read_now(u32 which, u64 offset, u8 *to, u64 size, u64 *got)
                     }
                     static u32 slow;
                     if (ms >= 100 && slow++ < 48)
-                        nx2_log("[rom] a read of %u KB, %u MB into the NUP file, took %u ms\n", take >> 10, (e->at + (in - e->data)) >> 20, ms);
+                        nx2_log("[rom] a read of %u KB, %u MB into the NUP file, took %u ms\n", take >> 10, at >> 20, ms);
                 } else if (e->kind == 2) {
                     rc = loose_read(e->at, in - e->data, to, take);
                 } else if (e->kind == 3) {
@@ -1717,7 +1804,10 @@ int nx2_game_open(const char *path) {
             u32 at = count++;
             for (; at; at--) {  // (kept in order: the game first, an update after any of an earlier version)
                 const Package before = nup_package(layers[at - 1]);
-                if (before.kind < p.kind || (before.kind == p.kind && before.version <= p.version)) break;
+                // The Edition program and its overrides belong above the shared data.
+                const int shared = !before.kind && !p.kind && before.title == 0x040019a01e2f2001ULL &&
+                                   p.title == 0x040019a01e2f2000ULL;
+                if (!shared && (before.kind < p.kind || (before.kind == p.kind && before.version <= p.version))) break;
                 layers[at] = layers[at - 1];
             }
             layers[at] = k;
@@ -2037,8 +2127,13 @@ int nx2_game_open(const char *path) {
                 else if (roms[i].files[k].kind == 3) lz4b_files++;
             }
         for (int k = 0; k < UNPACKED; k++) unpacked[k].rom = 0, unpacked[k].file = NONE;
+        if (packed && title == 0x040019a01e2f2001ULL && !strcmp(nx2_game_display_version, "1.1.0")) {
+            FILE *f = fopen(NX2_F("pakheaders"), "rb");
+            if (f) pak_headers = 1, fclose(f);
+        }
         if (packed && R_SUCCEEDED(threadCreate(&unpacker, unpacker_main, NULL, NULL, 0x40000, 0x2C, -2)) && R_SUCCEEDED(threadStart(&unpacker))) unpacker_up = 1;
-        if (packed) nx2_log("[game] %u of them are kept packed in the NUP file: each is unpacked whole when it is first read%s\n", (u64)packed,
+        if (packed) nx2_log("[game] %u of them are kept packed in the NUP file: unpacked whole on first read%s%s\n", (u64)packed,
+                            pak_headers ? " except for 128 KB PAK headers (<folder>/pakheaders)" : "",
                             unpacker_up ? "" : " (the thread for it couldn't be started: they can't be read)");
         if (lz4b_files) {
             const u64 pool_sz = nx2_lz4b_pool_size();

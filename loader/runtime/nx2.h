@@ -114,6 +114,7 @@ extern u64 nx2_spare_cache_need;  // contiguous bytes set aside by nx2_game_room
 // spare.c: the pages of the process's own code that nothing uses (a Switch title's on a Switch 2), handed over by kaiHEN's loader service
 void nx2_spare_claim(void);              // at the start, before the game is opened
 int nx2_spare_code_want(u64 bytes);      // 1: a module of that size (image, bss, thunks) can be put in place there
+void nx2_mp4mem_start(void);             // mp4mem.c: Metroid Prime 4's own allocator, given the spare pages for what its heap has no room for
 void nx2_spare_settle(void);             // once the game is opened: what the modules won't take joins the large pieces' memory
 void nx2_spare_tried(void);              // the modules are in place, or the game isn't started: the try is over (its file is taken off the card)
 int nx2_spare_has(const void *p);
@@ -124,6 +125,7 @@ u64 nx2_game_room_end(void);              // how far that stretch has to reach f
 void nx2_game_room_trimmed(u64 end);      // ... and that it ends there now: what was past it is the game's
 int nx2_merge_plan(const char *wish);     // merge.c: the modules that needn't be whole made into one image, when the game needs the room
 int nx2_merge_map(void *ro_service);      // ... and that image mapped by the loader service, after the modules kept whole
+void nx2_game_read_init(void);            // set up <folder>/bounce and <folder>/romtrace before the game's threads start
 u64 nx2_game_rom_size(void);               // the game's files as one image, made from the NUP's (and a mods folder's) as it is read
 u32 nx2_game_rom_read(u64 offset, u8 *to, u64 size, u64 *got);
 u32 nx2_game_aoc_count(void);              // its add-on content (kind 2 packages of the NUP file), each an image of its own
@@ -263,6 +265,7 @@ void nx2_ipc_answer(u8 *message, u32 result, const u8 *raw, u32 raw_size, u32 ob
 // console's own in theirs). %s %x %X (64 bit) %u %d %p %c only. A thread of the port's writes it to <folder>/log.txt.
 void nx2_log(const char *fmt, ...);
 void nx2_log_async(const char *fmt, ...);  // never wait for the card on a timing-sensitive thread
+void nx2_log_settle(void);  // wait briefly for the writer; safe on the game's threads
 void nx2_log_start(void);
 void nx2_log_wait(int on);  // 1: every line is on the card before nx2_log returns
 // 1: the long log, every system call the game makes for its first 1500 and more besides. For finding out why a game doesn't run;

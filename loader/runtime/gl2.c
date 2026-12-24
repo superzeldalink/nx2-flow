@@ -802,7 +802,46 @@ static u32 get_save_data_size_watched(s64 *out_data, s64 *out_journal, const voi
 }
 #endif
 
+#include "nx2_menu_black.h"
+// The title screen loops a movie (GUID below) behind the menu. Its data is
+// replaced with a small valid black MP4, so the SDK/player state completes
+// normally while the menu movie itself is not shown. Other movies keep their
+// real streams.
+static u32 movie_menu_source(void *self, void *reader, const char *path) {
+    const u64 *q = (const u64 *)reader;
+    const u8 *clip = NULL;
+    u32 clip_len = 0;
+    if (reader && q[1] == 0x429f6aebf398dac0ULL && q[2] == 0x1584b644669b01bdULL) {
+        clip = nx2_menu_black_mp4, clip_len = nx2_menu_black_mp4_len;
+    } else if (reader && q[1] == 0x47d59d2c8110eff6ULL && q[2] == 0x433c328946c439b4ULL) {
+        clip = nx2_menu_black_long_mp4, clip_len = nx2_menu_black_long_mp4_len;
+    }
+    if (clip) {
+        static u32 (*mem)(void *, const void *, int);
+        if (!mem) mem = nx2_symbol("_ZN5movie9Extractor13SetDataSourceEPKvi");
+        if (mem) {
+            const u32 rc = mem(self, clip, (int)clip_len);
+            static u32 said;
+            const u32 bit = clip == nx2_menu_black_mp4 ? 1u : 2u;
+            if (!(said & bit)) {
+                said |= bit;
+                nx2_log_async(bit == 1
+                    ? "[movie] main-menu movie replaced with a black video (rc %u)\n"
+                    : "[movie] idle main-menu movie replaced with a black video (rc %u)\n", rc);
+            }
+            return rc;
+        }
+        nx2_log("[movie] the memory SetDataSource symbol is missing\n");
+    }
+    if (reader && nx2_game_title_id == 0x040019a01e2f2001ULL) {
+        nx2_log_async("[movie] a movie of the game's starts: %x %x\n", q[1], q[2]);
+    }
+    static u32 (*real)(void *, void *, const char *);
+    if (!real) real = nx2_symbol("_ZN5movie9Extractor13SetDataSourceEPNS_18ClientStreamReaderEPKc");
+    return real(self, reader, path);
+}
 void *nx2_override(const char *name) {
+    if (!strcmp(name, "_ZN5movie9Extractor13SetDataSourceEPNS_18ClientStreamReaderEPKc")) return (void *)movie_menu_source;
 #ifdef NX2_LOADER
     if (!strcmp(name, "_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE"))
         return nx2_rumble_override(name);

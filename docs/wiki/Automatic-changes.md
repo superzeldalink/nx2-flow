@@ -75,6 +75,32 @@ If you use the PC preparation tool, run it again to update an older table. Its f
 profile includes `nofit` and `noheaps`. Remove any leftover `allocs` marker from the
 game folder when updating by hand. The in-game display works without heap profiling.
 
+### Metroid Prime 4: Beyond
+
+For the Nintendo Switch 2 Edition, version 1.1.0. Over a Switch game such as Civilization VII the game gets a heap of about
+6126 MB; it is made for about 8400 MB. It used to end with error 2168-0002 when a new game was started, after the difficulty
+was chosen. The loader now does the following without any setting:
+
+- **Less kept in memory.** The game keeps up to 512 MB of each of its large PAK files in memory; now it's 384 MB. This frees
+  about 220 MB.
+- **Spare memory as a fallback.** When the game's heap has no room for a piece, it comes from about 130 MB of the loader's
+  spare pages.
+- **A bug of the game's is worked around.** A list with room for three entries could get a fourth, written over other data.
+- **The main menu's movies are black.** This covers the movie behind the title screen and the one that starts when the menu
+  is left alone. The opening movie, the movie of a new game and the story's movies still play.
+
+Drawbacks:
+
+- The main menu has no moving background and no idle movie. There is no setting to bring them back.
+- With less of the PAK files in memory, the game reads the card more often. How much this adds to loading isn't measured.
+- The code changes are for version 1.1.0 only. Another version runs without them.
+
+The game was played into its opening on a console, at 120 pictures a second, and to the start of play in the emulator with a
+console's memory. Later areas haven't been checked for memory.
+
+`noauto` leaves out the two code changes (the 384 MB and the list). It doesn't bring back the menu's movies. `patch-off` has no
+effect on this game: without these changes it doesn't get into a new game.
+
 ## Turning things off by hand
 
 All of these are empty files in the game's folder (`/nx2-flow/<title id>/`):

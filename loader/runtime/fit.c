@@ -1224,8 +1224,47 @@ void nx2_own_patches(const char *module, const u8 *img, u64 image_size, u64 text
         nx2_log("[patch] <folder>/noauto is there: no change to the game's code is made here by rule\n");
         return;
     }
-    if (there_is(nx2_file("patch-off"))) return;
+    const int essential = nx2_game_title_id == 0x040019a01e2f2001ull &&
+        !strcmp(build, "B4D29F87732CAE04B9613D4F863975AECF608C96");
+    if (there_is(nx2_file("patch-off")) && !essential) return;
     char made[160] = "";
+    if (nx2_game_title_id == 0x040019a01e2f2001ull &&
+        !strcmp(build, "B4D29F87732CAE04B9613D4F863975AECF608C96") &&
+        text >= 0x1361510 && image_size >= 0x1361510 &&
+        code32(img + 0x19dc4c) == 0x540000a1 &&
+        code32(img + 0x19dcdc) == 0x540000a1 &&
+        code32(img + 0x135d5c4) == 0 &&
+        code32(img + 0x13582e4) == 0) {
+        static const u64 hook_at[2] = {0x19dc4c, 0x19dcdc};
+        static const u32 hook_to[2] = {0x1446fe5e, 0x1446e982};
+        static const u64 stub1_at[6] = {0x135d5c4, 0x135d5c8, 0x135d5cc, 0x135d5d0, 0x135d5d4, 0x135d5d8};
+        static const u32 stub1_to[6] = {0x54000080, 0xb85fc308, 0x71000d1f, 0x54000043, 0x17b9019f, 0x17b901a2};
+        static const u64 stub2_at[6] = {0x13582e4, 0x13582e8, 0x13582ec, 0x13582f0, 0x13582f4, 0x13582f8};
+        static const u32 stub2_to[6] = {0x54000080, 0xb85fc2e8, 0x71000d1f, 0x54000043, 0x17b9167b, 0x17b9167e};
+        int a = words_written("exefs_patches/nx2-queue-hooks", build, hook_at, hook_to, 2);
+        int b = words_written("exefs_patches/nx2-queue-stub1", build, stub1_at, stub1_to, 6);
+        int c = words_written("exefs_patches/nx2-queue-stub2", build, stub2_at, stub2_to, 6);
+        int af = words_written("exefs_patches-fallback/nx2-queue-hooks", build, hook_at, hook_to, 2);
+        int bf = words_written("exefs_patches-fallback/nx2-queue-stub1", build, stub1_at, stub1_to, 6);
+        int cf = words_written("exefs_patches-fallback/nx2-queue-stub2", build, stub2_at, stub2_to, 6);
+        if (a || b || c || af || bf || cf) {
+            const char *what = "the game's queue full check (nx2-queue)";
+            snprintf(made + strlen(made), sizeof(made) - strlen(made), "%s%s", made[0] ? ", and " : "", what);
+            nx2_log("[patch] by rule for this game's allocator queue: %s written to exefs_patches/nx2-queue-hooks|stub1|stub2/%s.ips (%u,%u,%u) and exefs_patches-fallback (%u,%u,%u)\n", what, build, (u64)a, (u64)b, (u64)c, (u64)af, (u64)bf, (u64)cf);
+        }
+    }
+    // The game keeps up to 512 MB of each large PAK in memory, whatever memory it has. With a Switch game as the host that
+    // leaves too little for a new game: 384 MB each. What isn't kept is read from the PAK when it is asked for.
+    if (essential && text >= 0x8eb10c && code32(img + 0x8eb108) == 0x52a40008) {
+        static const u64 cache_at[1] = {0x8eb108};
+        static const u32 cache_to[1] = {0x52a30008};
+        const int a = words_written("exefs_patches/nx2-pakcache-384", build, cache_at, cache_to, 1);
+        const int b = words_written("exefs_patches-fallback/nx2-pakcache-384", build, cache_at, cache_to, 1);
+        if (a || b) {
+            snprintf(made + strlen(made), sizeof(made) - strlen(made), "%sits PAK caches (nx2-pakcache-384)", made[0] ? ", and " : "");
+            nx2_log("[patch] by rule for this game's memory: 384 MB of each PAK are kept in memory, not 512 (%u,%u)\n", (u64)a, (u64)b);
+        }
+    }
     if (nx2_game_title_id == 0x0400f2c0115b6001ull && !strcmp(build, "6FC84352F8FF29908D3E708F11BE183A9593C8E6"))
         zelda_build = 3;
     if (nx2_game_title_id == 0x0400486024dec000ull && !strcmp(build, "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348")) {
@@ -1265,6 +1304,12 @@ void nx2_own_patches(const char *module, const u8 *img, u64 image_size, u64 text
         }
     }
     if (!made[0]) return;
+    if (essential) {
+        nx2_notice("Changes to this game's code were made here by rule and are used from this start on: %s. These changes are kept on for every start "
+                   "(also copied to exefs_patches-fallback, so they stay even if other automatic changes are on trial). To have none made: put an empty "
+                   "file named noauto in the game's folder (nx2-flow menu > the game's options > Advanced > Automatic changes).", made);
+        return;
+    }
     file_write(nx2_file("patch-trial"), (const u8 *)"0\n", 2);
     nx2_notice("Changes to this game's code were made here by rule and are used from this start on: %s. They are on trial: if the game ends itself in its "
                "first 90 seconds with them, the next start leaves them out by itself. To have none made: put an empty file named noauto in the game's "

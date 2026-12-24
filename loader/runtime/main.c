@@ -494,6 +494,9 @@ int main(int argc, char **argv) {
             FILE *bo = fopen(NX2_F("bounce"), "rb");
             nx2_bounce = bo != NULL;
             if (bo) fclose(bo);
+#ifdef NX2_LOADER
+            nx2_game_read_init();
+#endif
             FILE *sw = fopen(NX2_F("stackwatch"), "rb");
             nx2_stackwatch = sw != NULL;
             if (sw) fclose(sw);

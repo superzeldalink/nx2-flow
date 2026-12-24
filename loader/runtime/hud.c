@@ -258,7 +258,9 @@ static void paint(int index) {
             const u8 bits = font[(u8)hud.line[i]][x];
             for (int y = 0; y < 7; ++y) {
                 if (!(bits & (1 << y))) continue;
-                u32 *p = pixels + ((3 + y * 2) * pitch + 3 + i * 12 + x * 2) * hud.scale;
+                // Metroid Prime 4 Edition presents the diagnostic strip bottom-up.
+                const int line = nx2_game_title_id == 0x040019a01e2f2001ULL ? 6 - y : y;
+                u32 *p = pixels + ((3 + line * 2) * pitch + 3 + i * 12 + x * 2) * hud.scale;
                 for (int row = 0; row < block; row++, p += pitch)
                     for (int col = 0; col < block; col++) p[col] = color;
             }

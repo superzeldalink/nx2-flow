@@ -13,6 +13,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "nx2.h"
 
@@ -345,9 +346,11 @@ typedef struct {
     u64 size;
 } Nx2FsPart;
 
-// Read `size` bytes at virtual offset `at` across a multi-part file (4 MiB max per IPC chunk),
-// serialized per chunk with `lock` when non-NULL.
-static inline u32 nx2_fs_read_parts(const Nx2FsPart *parts, u32 nparts, u32 *lock, u64 at, void *to, u64 size) {
+enum { NX2_FS_READ_CHUNK = 4u << 20 };
+
+// Read across a multi-part file. Optional staging is a scratch buffer of NX2_FS_READ_CHUNK bytes.
+// The same lock serializes the file session and protects shared staging until the bytes are copied.
+static inline u32 nx2_fs_read_parts(const Nx2FsPart *parts, u32 nparts, u32 *lock, u64 at, void *to, u64 size, u8 *staging) {
     u8 *out = (u8 *)to;
     u32 k = 0;
     u64 in = at;
@@ -355,10 +358,11 @@ static inline u32 nx2_fs_read_parts(const Nx2FsPart *parts, u32 nparts, u32 *loc
     while (size) {
         if (k >= nparts) return 0x2EE202u;
         const u64 left = parts[k].size - in;
-        u64 take = size < (4u << 20) ? size : (4u << 20), got = 0;
+        u64 take = size < NX2_FS_READ_CHUNK ? size : NX2_FS_READ_CHUNK, got = 0;
         if (take > left) take = left;
         if (lock) nx2_fs_lock(lock);
-        const u32 rc = nx2_fs_file_read(&parts[k].file, (s64)in, out, take, &got);
+        const u32 rc = nx2_fs_file_read(&parts[k].file, (s64)in, staging ? staging : out, take, &got);
+        if (staging && !rc && got == take) memcpy(out, staging, take);
         if (lock) nx2_fs_unlock(lock);
         if (rc) return rc;
         if (got != take) return 0x2EE202u;
