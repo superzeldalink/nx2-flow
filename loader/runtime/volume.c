@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Keep device tuning and applet balance under game control. Read host levels once
+// Keep device tuning and applet balance under game control, except for a game that asks
+// for no device tuning at all: the auto tune mode is turned on for it. Read host levels once
 // when imports are bound; the wrappers on game threads call only the game's SDK.
 // Only an explicit game.cfg volume other than 100 scales the final mix and AudioOut PCM.
 #if defined(__SWITCH2__) && defined(NX2_LOADER)
@@ -163,6 +164,24 @@ static int w_is_auto(void) {
     if (few(&said, 8)) nx2_log("[audio] the device output volume's auto tune mode is %s\n", (on & 1) ? "on" : "off");
     return on;
 }
+// Metroid Prime 4 never touches the devices' volumes, where the other games end with the auto tune mode on: without it the
+// speaker stays at 1000/1000. Turned on once, on the game's thread, as those games do after they add their sink.
+static void auto_for_game(void) {
+    static int done;
+    if (r_set_auto || r_set_device || __atomic_exchange_n(&done, 1, __ATOMIC_RELAXED)) return;
+    void (*set)(int) = (void (*)(int))nx2_symbol("_ZN2nn5audio40SetDeviceOutputVolumeAutoTuneModeEnabledEb");
+    int (*is)(void) = (int (*)(void))nx2_symbol("_ZN2nn5audio39IsDeviceOutputVolumeAutoTuneModeEnabledEv");
+    float (*get)(const Name *) = (float (*)(const Name *))nx2_symbol("_ZN2nn5audio26GetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameE");
+    if (!set || !is || !get) {
+        nx2_log("[audio] the game sets no device's volume, and its SDK has no auto tune mode\n");
+        return;
+    }
+    static const Name speaker = {"AudioBuiltInSpeakerOutput"};
+    const u64 before = thousandths(get(&speaker));
+    set(1);
+    nx2_log("[audio] the game sets no device's volume: auto tune mode turned on for it (read back %d); the speaker's was %u/1000, is %u/1000\n",
+            (s64)(is() & 1), before, thousandths(get(&speaker)));
+}
 static u32 w_add_sink(void *config, void *sink, void *mix, const s8 *input, int count, const char *name) {
     static int said;
     const u32 rc = r_add_sink(config, sink, mix, input, count, name);
@@ -176,6 +195,7 @@ static u32 w_add_sink(void *config, void *sink, void *mix, const s8 *input, int 
             nx2_log("[audio-check] sink input indices: %d %d %d %d %d %d\n", ch[0], ch[1], ch[2], ch[3], ch[4], ch[5]);
         }
     }
+    if (!rc) auto_for_game();
     return rc;
 }
 // The final mix: all that the audio renderer plays passes through it, at a volume of the game's (1 when it sets none).
