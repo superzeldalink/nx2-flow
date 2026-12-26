@@ -163,13 +163,17 @@ from HOME for the console to know it).
 ### Switch 1 games over Civ VII
 
 Upstream never uses Civ VII as a donor. This fork does: it is a Switch title, so a 64-bit Switch game (NSP, XCI) can run in
-its place. One game has been started this way on a console so far.
+its place. One game, Nidhogg 2, has been tried this way on a console so far.
+
+Use the [kaiHEN fork's release](https://github.com/superzeldalink/kaihen/releases) of 2026-12-26 or later. With the one before,
+pressing R in the game, also for the controller screen's L + R, could lock the whole console the next time that screen opened.
 
 1. Put your console's own `prod.keys` in `/switch/`, and the game's NSP or XCI (with its update NSP beside it) in the games folder.
 2. To keep the file, set **Settings > Extraction > Once a file is unpacked** to *Keep the file*. Otherwise it is deleted.
 3. Start the game in nx2-flow. It is unpacked once, then Civ VII is started with the game's files.
 4. **Afterwards**, open nx2-flow once and close it: this gives back Civ VII's folder in `kaihen/contents/`. Then open the
-   homebrew menu again holding R before starting a Switch 2 game. While the Switch game's files are in place, the
+   homebrew menu again, holding R until it appears, before starting a Switch 2 game. Don't copy other files into
+   `kaihen/contents/` before that. While the Switch game's files are in place, the
    `.stub` files and `sysres` are set aside, so a Switch 2 game would have less memory.
 
 A 64-bit game's saves are read and written on the card, and Civ VII's saves aren't touched. This needs
