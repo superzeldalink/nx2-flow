@@ -120,6 +120,10 @@ A game's options > **Language** (game.cfg's `language`). A game asks the console
 answers for the title the menu was opened over: on a console set to Japanese every game started in Japanese. The loader
 tells the game the language chosen here instead: English unless you change it. "The console's own" leaves the console's answer.
 
+Through LayeredFS the same setting applies to 64-bit games: at each start the menu puts in a copy of the game's `sdk` that
+answers the language chosen, and puts the game's own back afterwards. A 32-bit game gets the console's answer. If the game
+doesn't have the language chosen, it gets the console's answer too. The game's `layered-log.txt` says what it was told.
+
 ## Volume boost
 
 By default the loader passes through the game's final mix and AudioOut samples at 100%.

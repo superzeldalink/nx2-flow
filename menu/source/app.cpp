@@ -1865,6 +1865,8 @@ Platform::LayeredStart App::LayeredFor(const Game& game) const {
     s.standin = standin_on(Value(cfg, "standin"), s.kind);  // (the game's options: Service stand-in)
     s.sdsaves = s.standin && Value(cfg, "sdsaves") != "off";  // (Saves on the card: done by the stand-in)
     s.gpu_mb = static_cast<unsigned>(GpuForced(Value(cfg, "gpu")));  // (the game's options: Graphics memory)
+    const std::string language = Value(cfg, "language");  // (English when none is chosen, as with the game loader)
+    s.language = language.empty() ? "en-US" : language == "console" ? "" : language;
     s.usb_image = game.usb_image, s.usb_code = game.usb_code;
     s.net_host = game.net_host;
     return s;
@@ -3283,24 +3285,25 @@ std::vector<App::Row> App::SheetRows() {
             mod_rows.push_back(std::move(mod));
         }
     }
-    if (!sheet_layered) {
-        // (the language the game runs in, after its saved data: the game loader tells the game this one, whatever the console's)
-        {
-            const std::string code = Value(game_cfg, "language");
-            std::string name = code.empty() || code == "en-US" ? "English" : code;
-            for (const LanguageChoice& choice : kLanguages) {
-                if (code == choice.code) {
-                    name = choice.name;
-                }
-            }
-            Row language{"Language", name,
-                         "Game loader only. The language the game is told to run in, whatever the console is set to (a console set to "
-                         "Japanese starts every game in Japanese otherwise). The console's own: what the console answers.",
-                         true};
-            language.id = kSheetLanguage;
-            auto at_saves = std::find_if(rows.begin(), rows.end(), [](const Row& r) { return r.id == kSheetSaves; });
-            rows.insert(at_saves == rows.end() ? rows.end() : at_saves + 1, std::move(language));
+    // (the language the game runs in, after its saved data: the game is told this one, whatever the console's; by the game loader,
+    // or through LayeredFS in a copy of its sdk, lfs/lfs_lang.h)
+    const std::string language_code = Value(game_cfg, "language");
+    std::string language_name = language_code.empty() || language_code == "en-US" ? "English" : language_code;
+    for (const LanguageChoice& choice : kLanguages) {
+        if (language_code == choice.code) {
+            language_name = choice.name;
         }
+    }
+    const bool language_told = !((layered || sheet_layered) && game_kind == 4);
+    Row language_row{"Language", language_told ? language_name : "N/A (32-bit)",
+                     "The language the game is told to run in, whatever the console is set to (a console set to Japanese starts "
+                     "every game in Japanese otherwise). The console's own: what the console answers. A game that doesn't have "
+                     "the language chosen may use another.",
+                     language_told};
+    language_row.id = kSheetLanguage;
+    if (!sheet_layered) {
+        auto at_saves = std::find_if(rows.begin(), rows.end(), [](const Row& r) { return r.id == kSheetSaves; });
+        rows.insert(at_saves == rows.end() ? rows.end() : at_saves + 1, language_row);
         // (first of all: they decide how the game starts through LayeredFS)
         rows.insert(rows.begin(), {standin_row, sd_saves});
         if (Exists(folder + "/notice.txt")) {
@@ -3366,6 +3369,7 @@ std::vector<App::Row> App::SheetRows() {
             sd_saves.value = "Not used (in place of itself)";
         }
         only.insert(only.begin(), {standin_row, sd_saves});  // (first of all, as in the game's options)
+        only.push_back(language_row);
         for (const Row& mod : mod_rows) {
             only.push_back(mod);
         }

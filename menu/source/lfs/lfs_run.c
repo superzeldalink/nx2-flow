@@ -570,12 +570,11 @@ static u64 pick(void) {
         if (!allowed(d, 0) && lfs_unfiltered) {
             // (nx2-usb: any title the person chose, as asked; what nx2-flow would have said is only logged)
             say("NOTE: nx2-flow wouldn't take %016llx for this game (%s title, %s); taken as chosen\n", (unsigned long long)d,
-                kind_of_title(d), never_donor(d) ? "never a donor" : is_self(d) ? "the game itself" : !srs_fits(d) ? "too little system memory" : "another kind");
+                kind_of_title(d), is_self(d) ? "the game itself" : !srs_fits(d) ? "too little system memory" : "another kind");
             return d;
         }
         if (!allowed(d, 0)) {
-            if (never_donor(d)) snprintf(why, sizeof why, "%s cannot be used as a donor title. Choose another.", what);
-            else if (is_self(d)) snprintf(why, sizeof why, "%s is this game's own installed copy (disabled in Options).", what);
+            if (is_self(d)) snprintf(why, sizeof why, "%s is this game's own installed copy (disabled in Options).", what);
             else if (!srs_fits(d))
                 snprintf(why, sizeof why, "%s provides %lld KB of system resources, but %s requires %u KB. Choose another donor title or "
                          "enable Whole RomFS (a kaiHEN fork).", what, title_srs(d) >> 10, G->name, (unsigned)(lfs_srs >> 10));
@@ -935,7 +934,7 @@ static int move_in(u64 folder_id, u64 donor, FlowState *s) {
     // aside as its mods, below)
     const int game_code = listed_in(game_ex, "main") || listed_in(at, "exefs.nsp");
     if ((exists(at) || listed_in(CONTENTS, name)) &&
-        (listed_in(game_ex, "sdk.nx2") || listed_in(at, "nx2.ini") ||
+        (listed_in(game_ex, "sdk.nx2") || listed_in(game_ex, LANG_ASIDE) || listed_in(at, "nx2.ini") ||
          (game_code && (listed_in(at, "romfs.bin") || listed_in(at, "romfs.whole") || listed_in(at, "romfs.layer.bin"))))) {
         say("%s holds a game another start put there (nx2-layered's?): put it back from there first. Nothing moved\n", at);
         left_folder = folder_of(folder_id);
@@ -1056,6 +1055,7 @@ static int move_in(u64 folder_id, u64 donor, FlowState *s) {
     char ngc_sdk[300], sdk[400], aside[400];
     snprintf(ngc_sdk, sizeof ngc_sdk, "%s/ngc-sdk.nso", G->home);
     snprintf(sdk, sizeof sdk, "%s/sdk", ex), snprintf(aside, sizeof aside, "%s/sdk.nx2", ex);
+    language_out(ex);
     if (G->ngc && exists(ngc_sdk) && exists(sdk) && !exists(aside)) {
         if (rename(sdk, aside)) say("the name filter couldn't be put in (the game's sdk wasn't set aside): the console's is used\n");
         else if (rename(ngc_sdk, sdk)) {
@@ -1063,6 +1063,11 @@ static int move_in(u64 folder_id, u64 donor, FlowState *s) {
             say("the name filter couldn't be put in: the console's is used\n");
         } else say("the name filter: the game's sdk with a filter that needs no service (ngc-sdk.nso)\n");
     }
+    // (the language the game is told, in a copy of its sdk: lfs_lang.h)
+    if (!G->language) say("language: the console's answer (the game's options)\n");
+    else if (G->kind == 4) say("language: not told to a 32-bit game: the console's answer\n");
+    else if (exists(sdk)) language_in(ex, G->home, G->language);
+    else say("language: no sdk file in the game's code: the console's answer\n");
     // the mods, COPIED where kaiHEN's LayeredFS reads a title's mods: their files as loose files in romfs/ (kaiHEN takes them
     // before romfs.bin's). A set laid out as Atmosphere's (a romfs/ folder in it) gives that folder; else the set itself is the
     // RomFS's files (nx2-flow's mods/ as the game loader reads it), less its Code/ (the game loader's hooks). Its exefs/, if it has

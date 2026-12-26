@@ -667,6 +667,7 @@ static void slot_dir_at(char *out, size_t size, const char *root, const char *ga
     else snprintf(out, size, "%s/%s/save-lfs-%d", root, game, slot);
 }
 static void slot_dir(char *out, size_t size, const char *game, int slot) { slot_dir_at(out, size, ROOT, game, slot); }
+#include "lfs_lang.h"
 // The launcher's additions taken out of a game's code in kaiHEN's folder, before the code goes back to the game's folder (home):
 // the sdk with the name filter needing no service (the launcher moved it in from home/ngc-sdk.nso and set the game's own aside as
 // sdk.nx2): it goes back to home, and the game's own back in place. The main.npdm.srs.<hex> mark (the system resource size, for
@@ -676,6 +677,7 @@ static void stand_in_out(const char *exefs, const char *home) {
     char sdk[400], aside[400], kept[400];
     snprintf(sdk, sizeof sdk, "%s/sdk", exefs), snprintf(aside, sizeof aside, "%s/sdk.nx2", exefs);
     snprintf(kept, sizeof kept, "%s/ngc-sdk.nso", home);
+    language_out(exefs);  // (made of whichever sdk was in, so out before it)
     if (exists(aside)) {
         if (exists(sdk) && (exists(kept) ? remove(sdk) : rename(sdk, kept))) say("  %s not moved back to %s\n", sdk, kept);
         if (rename(aside, sdk)) say("  %s not put back as %s\n", aside, sdk);

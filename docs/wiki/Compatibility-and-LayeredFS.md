@@ -160,6 +160,25 @@ The console knows the running game as the donor. So:
 If no installed title fits, the menu says so: insert or install a game of that kind (a game card must have been started once
 from HOME for the console to know it).
 
+### Switch 1 games over Civ VII
+
+Upstream never uses Civ VII as a donor. This fork does: it is a Switch title, so a 64-bit Switch game (NSP, XCI) can run in
+its place. One game has been started this way on a console so far.
+
+1. Put your console's own `prod.keys` in `/switch/`, and the game's NSP or XCI (with its update NSP beside it) in the games folder.
+2. To keep the file, set **Settings > Extraction > Once a file is unpacked** to *Keep the file*. Otherwise it is deleted.
+3. Start the game in nx2-flow. It is unpacked once, then Civ VII is started with the game's files.
+4. **Afterwards**, open nx2-flow once and close it: this gives back Civ VII's folder in `kaihen/contents/`. Then open the
+   homebrew menu again holding R before starting a Switch 2 game. While the Switch game's files are in place, the
+   `.stub` files and `sysres` are set aside, so a Switch 2 game would have less memory.
+
+A 64-bit game's saves are read and written on the card, and Civ VII's saves aren't touched. This needs
+`/nx2-flow/standin.nso`: without it, for a 32-bit game, or with *Saves on the card* off, the saves are swapped (see
+[Saves](#saves)), so keep a backup of your Civ VII saves. The start screen says which, but doesn't check that `standin.nso` is
+there; the game's `layered-log.txt` says what was done. A 32-bit Switch game may not start.
+
+A 64-bit game is told to run in English unless you choose another [language](Automatic-changes.md#language) for it.
+
 ## How the menu picks the way
 
 - **Settings (−) > Start games**: *With the game loader* (the default) or *Through LayeredFS*. Stored as `start` in
@@ -239,8 +258,11 @@ size and the free room, and unpacks it:
 
 ## Saves
 
-Under LayeredFS the game saves **into the donor's saves**, because the console knows it as the donor. nx2-flow swaps them
-around each run.
+A 64-bit Switch game reads and writes its saves **straight on the card**, through `/nx2-flow/standin.nso`, and the donor's saves
+are left alone. This is the default (*Service stand-in* and *Saves on the card* on).
+
+Otherwise (a 32-bit game, either of them off, or no `standin.nso`) the game saves **into the donor's saves**, because the console
+knows it as the donor, and nx2-flow swaps them around each run. The swap below is about that case.
 
 - **Slots.** Each slot holds one save per user of the console: `lfs-save/<user>/` (the default slot) and
   `lfs-saves/<slot>/<user>/`. These are separate from the game loader's saves (`save/`, `saves/<slot>/`). The slots screen can

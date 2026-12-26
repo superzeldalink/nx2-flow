@@ -494,17 +494,8 @@ static const char *kind_rule(int kind) {
                                         : "Runs in place of a 32-bit compatibility-mode title only (the same address space).")
                        : "Runs in place of an enhanced edition, or of a 64-bit compatibility-mode title.";
 }
-// Titles never used as a donor, whatever is chosen (automatic, at random, or by hand): kept out at the user's request. Its 01
-// and 04 ids alike.
-static const u64 never_donors[] = {0x0100c3601518c000ull};
-static int never_donor(u64 d) {
-    for (size_t k = 0; k < sizeof never_donors / sizeof *never_donors; k++)
-        if ((never_donors[k] & 0x00FFFFFFFFFFF000ull) == (d & 0x00FFFFFFFFFFF000ull)) return 1;
-    return 0;
-}
-// One title per game in the list: an enhanced edition is listed by its 01 record, not by its 04 beside it as well. Never one of
-// never_donors.
-static int listed(u64 d) { return !((d >> 56) == 0x04 && has(base01(d))) && !never_donor(d); }
+// One title per game in the list: an enhanced edition is listed by its 01 record, not by its 04 beside it as well.
+static int listed(u64 d) { return !((d >> 56) == 0x04 && has(base01(d))); }
 
 // The size of a user's save, and of its journal, that a title's control data asks for (the system makes the save so): 0 if it
 // can't be read. A game run in a title's place saves into that title's save, and can't make it larger.

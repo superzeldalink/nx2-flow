@@ -54,6 +54,7 @@ typedef struct {
                             // not swapped): needs the module and kaiHEN 20261201; else, or when not set, swapped as before
     int svc_ok;             // the user was told the title doesn't allow services the game uses, and goes on
     unsigned gpu_mb;        // graphics memory (main.npdm's word 0x10) forced to this many MB; 0: the game's own
+    const char* language;   // the language the game is told to run in ("en-US"); NULL: what the console answers. 64-bit games only
 } LfsGame;
 
 /// What a start would do, told before it: the title it would run in place of and how its save compares. Nothing is moved.
