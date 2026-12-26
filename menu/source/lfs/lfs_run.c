@@ -200,6 +200,34 @@ static int move_back(const char *from, const char *to, int *bad) {
     return 0;
 }
 
+// What is in the title's place and isn't the game's, once the game's own is out: files put there since the start (a package
+// unpacked onto the card meanwhile). They are the title's, and newer than those set aside: moved in among them.
+static int merge_into(const char *from, const char *to, int depth) {
+    if (depth > 24) return -1;
+    mkdir(to, 0777);
+    for (int guard = 0; guard < 4096; guard++) {  // (one entry at a time: a folder isn't changed while it is being read)
+        DIR *d = opendir(from);
+        if (!d) return -1;
+        char src[FS_MAX_PATH] = {0}, dst[FS_MAX_PATH];
+        struct dirent *e;
+        while ((e = readdir(d)))
+            if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) {
+                snprintf(src, sizeof src, "%s/%s", from, e->d_name);
+                snprintf(dst, sizeof dst, "%s/%s", to, e->d_name);
+                break;
+            }
+        closedir(d);
+        if (!src[0]) return rmdir(from);
+        if (is_dir(src)) {
+            if (merge_into(src, dst, depth + 1)) return -1;
+            continue;
+        }
+        if (exists(dst) && remove(dst)) return -1;
+        if (rename(src, dst)) return -1;
+    }
+    return -1;
+}
+
 static int flow_put_back(void) {
     FlowState s;
     const int got = flow_state_read(&s);
@@ -218,12 +246,20 @@ static int flow_put_back(void) {
     if (!is_dir(at) && !listed_in(CONTENTS, at + strlen(CONTENTS "/"))) {
         say("%s: nothing of it is in the place of %016llx (put back already): its saves and everything else left as they are\n",
             s.home, (unsigned long long)s.folder);
+        snprintf(from, sizeof from, "%s.kept", at);
+        if (s.kept && is_dir(from) && rename(from, at)) {
+            say("  the donor's own mods, %s, not put back as %s\n", from, at);
+            return -1;
+        }
         remove(FLOW_STATE);
         return 0;
     }
     snprintf(from, sizeof from, "%s/exefs", at);
-    stand_in_out(from, s.home);  // (what the start added to the game's code, out first: the name filter's sdk, the srs mark)
-    snprintf(to, sizeof to, "%s/exefs", s.home), move_back(from, to, &bad);
+    // (an exefs with no main isn't a game's: the title's own, put there after the game's was moved home)
+    const int not_games = is_dir(from) && !listed_in(from, "main");
+    if (!not_games) stand_in_out(from, s.home);  // (what the start added to the game's code, out first: the name filter's sdk, the srs mark)
+    snprintf(to, sizeof to, "%s/exefs", s.home);
+    if (!not_games) move_back(from, to, &bad);
     snprintf(from, sizeof from, "%s/exefs.nsp", at), snprintf(to, sizeof to, "%s/exefs.nsp", s.home), move_back(from, to, &bad);
     snprintf(from, sizeof from, "%s/romfs.bin", at), snprintf(to, sizeof to, "%s/romfs.bin", s.home), move_back(from, to, &bad);
     snprintf(from, sizeof from, "%s/romfs.whole", at), snprintf(to, sizeof to, "%s/romfs.whole", s.home);
@@ -241,7 +277,7 @@ static int flow_put_back(void) {
     if (s.patches[0] && is_dir(PATCHES)) rm_tree(PATCHES);  // (a copy too)
     if (s.mods[0] && !s.romfs_dir && exists(from)) say("  the copy of the mods, %s, couldn't all be deleted\n", from), bad = 1;
     // (anything of the game's still listed in the title's place: not moved, whatever a stat said)
-    if (listed_in(at, "exefs") || listed_in(at, "romfs.bin") || listed_in(at, "exefs.nsp")) {
+    if ((!not_games && listed_in(at, "exefs")) || listed_in(at, "romfs.bin") || listed_in(at, "exefs.nsp")) {
         say("  %s still holds the game's code or files\n", at);
         bad = 1;
     }
@@ -250,7 +286,13 @@ static int flow_put_back(void) {
         if (s.kept) {
             snprintf(from, sizeof from, "%s.kept", at);
             if (!exists(from) && !is_dir(from)) say("  the donor's own mods, %s, aren't there (put back already, or never set aside)\n", from);
-            else if (rename(from, at)) say("  the donor's own mods, %s, not put back as %s\n", from, at), bad = 1;
+            else {
+                if (is_dir(at)) {
+                    say("  %s isn't empty: files put there since the start, moved in with the donor's own\n", at);
+                    if (merge_into(at, from, 0)) say("  not all of them could be moved\n");
+                }
+                if (rename(from, at)) say("  the donor's own mods, %s, not put back as %s\n", from, at), bad = 1;
+            }
         }
     }
     say("%s: its code and files %s from the place of %016llx\n", s.home, bad ? "NOT all moved back" : "moved back", (unsigned long long)s.folder);
