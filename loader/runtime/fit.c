@@ -1254,15 +1254,21 @@ void nx2_own_patches(const char *module, const u8 *img, u64 image_size, u64 text
         }
     }
     // The game keeps up to 512 MB of each large PAK in memory, whatever memory it has. With a Switch game as the host that
-    // leaves too little for a new game: 384 MB each. What isn't kept is read from the PAK when it is asked for.
+    // leaves too little for a new game, and later for a movie: 256 MB each. What isn't kept is read from the PAK when it is asked for.
     if (essential && text >= 0x8eb10c && code32(img + 0x8eb108) == 0x52a40008) {
         static const u64 cache_at[1] = {0x8eb108};
-        static const u32 cache_to[1] = {0x52a30008};
-        const int a = words_written("exefs_patches/nx2-pakcache-384", build, cache_at, cache_to, 1);
-        const int b = words_written("exefs_patches-fallback/nx2-pakcache-384", build, cache_at, cache_to, 1);
+        static const u32 cache_to[1] = {0x52a20008};
+        static const char *const before[2] = {"exefs_patches/nx2-pakcache-384", "exefs_patches-fallback/nx2-pakcache-384"};
+        for (u32 k = 0; k < 2; k++) {  // (an earlier version's, of the same word)
+            char rel[200];
+            snprintf(rel, sizeof rel, "%s/%s.ips", before[k], build);
+            remove(nx2_file(rel));
+        }
+        const int a = words_written("exefs_patches/nx2-pakcache-256", build, cache_at, cache_to, 1);
+        const int b = words_written("exefs_patches-fallback/nx2-pakcache-256", build, cache_at, cache_to, 1);
         if (a || b) {
-            snprintf(made + strlen(made), sizeof(made) - strlen(made), "%sits PAK caches (nx2-pakcache-384)", made[0] ? ", and " : "");
-            nx2_log("[patch] by rule for this game's memory: 384 MB of each PAK are kept in memory, not 512 (%u,%u)\n", (u64)a, (u64)b);
+            snprintf(made + strlen(made), sizeof(made) - strlen(made), "%sits PAK caches (nx2-pakcache-256)", made[0] ? ", and " : "");
+            nx2_log("[patch] by rule for this game's memory: 256 MB of each PAK are kept in memory, not 512 (%u,%u)\n", (u64)a, (u64)b);
         }
     }
     if (nx2_game_title_id == 0x0400f2c0115b6001ull && !strcmp(build, "6FC84352F8FF29908D3E708F11BE183A9593C8E6"))

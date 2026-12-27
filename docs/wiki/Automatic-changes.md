@@ -81,10 +81,13 @@ For the Nintendo Switch 2 Edition, version 1.1.0. Over a Switch game such as Civ
 6126 MB; it is made for about 8400 MB. It used to end with error 2168-0002 when a new game was started, after the difficulty
 was chosen. The loader now does the following without any setting:
 
-- **Less kept in memory.** The game keeps up to 512 MB of each of its large PAK files in memory; now it's 384 MB. This frees
-  about 220 MB.
+- **Less kept in memory.** The game keeps up to 512 MB of each of its large PAK files in memory; now it's 256 MB. This frees
+  about 840 MB.
 - **Spare memory as a fallback.** When the game's heap has no room for a piece, it comes from about 130 MB of the loader's
   spare pages.
+- **Room kept for movies.** Every movie needs one piece of 147 MB. After an hour of play the heap could have no gap that large:
+  the movie never began and the game waited for it without end. The pieces of the first two movies are now kept for later ones,
+  and go back to the heap when something else finds no room.
 - **A bug of the game's is worked around.** A list with room for three entries could get a fourth, written over other data.
 - **The console's speaker tuning is on.** The game doesn't ask for the "auto tune" of the output volume, as other Switch 2
   games do, and played more quietly. The loader turns it on for it.
@@ -92,14 +95,16 @@ was chosen. The loader now does the following without any setting:
 Drawbacks:
 
 - With less of the PAK files in memory, the game reads the card more often. How much this adds to loading isn't measured.
+- Up to 295 MB stay reserved for movies while none is playing.
 - The code changes are for version 1.1.0 only. Another version runs without them.
 
 The game was played into its opening on a console, at 120 pictures a second, and to the start of play in the emulator with a
-console's memory. Later areas haven't been checked for memory.
+console's memory. It was also played on a console for over an hour, until a movie that never began. The change for that has been
+run in the emulator only.
 
 An empty file named `blackmenu` in the game's folder makes the main menu's movies black, should memory run short.
 
-`noauto` leaves out the two code changes (the 384 MB and the list). `patch-off` has no
+`noauto` leaves out the two code changes (the 256 MB and the list). `patch-off` has no
 effect on this game: without these changes it doesn't get into a new game.
 
 ## Turning things off by hand

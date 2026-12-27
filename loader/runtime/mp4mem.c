@@ -9,6 +9,10 @@
 // functions, and every piece is taken and given back through it. Here those functions are stood in for: a piece the game's heap has
 // no room for is of the spare pages, past what the loader needs to unpack files.
 //
+// A movie takes one piece of 147 MB (the decoder's memory is in it), more than there is of spare pages. After an hour of play the
+// heap had no gap of that size left: the movie never began and the game waited for it without end. So the pieces the first movies
+// were given are kept for the next ones, and go back to the heap only when something else finds no room anywhere.
+//
 // Giving back: the game finds a piece's owner in a table by the megabyte (address less the heap's start), and with no owner there
 // asks the global object. The table is only as long as the heap, so it is replaced by one for every address, empty as it was.
 //
@@ -112,6 +116,49 @@ static u64 lent_size(u64 p) {
     return size;
 }
 
+// ---------------------------------------------------------------- the movies' pieces
+#define MOVIE (64ull << 20)  // (what is asked for from outside main and is at least this large)
+static struct {
+    u64 at, size;
+    u32 used;
+} kept[2];  // (as one movie ends the next is there already)
+
+static void *kept_taken(u64 size, u64 align) {
+    u64 p = 0;
+    lock();
+    for (u32 k = 0; k < 2 && !p; k++)
+        if (kept[k].at && !kept[k].used && kept[k].size >= size && !(align && kept[k].at & (align - 1))) p = kept[k].at, kept[k].used = 1;
+    unlock();
+    return (void *)p;
+}
+static void keep(void *p, u64 size) {
+    lock();
+    for (u32 k = 0; k < 2; k++)
+        if (!kept[k].at) {
+            kept[k].at = (u64)p, kept[k].size = size, kept[k].used = 1;
+            break;
+        }
+    unlock();
+}
+static int kept_back(u64 p) {
+    int is = 0;
+    lock();
+    for (u32 k = 0; k < 2; k++)
+        if (kept[k].at == p && kept[k].used) kept[k].used = 0, is = 1;
+    unlock();
+    return is;
+}
+// (one that no movie has, to the heap: 0 when there is none)
+static u64 kept_let_go(void *self) {
+    u64 p = 0, size = 0;
+    lock();
+    for (u32 k = 0; k < 2 && !p; k++)
+        if (kept[k].at && !kept[k].used) p = kept[k].at, size = kept[k].size, kept[k].at = 0;
+    unlock();
+    if (p) real_free(self, (void *)p);
+    return size;
+}
+
 // ---------------------------------------------------------------- what is taken, for the log
 static struct {
     u64 at, size;
@@ -186,9 +233,18 @@ static void *alloc(void *self, u64 size, u64 align, u32 flags, u32 w4, void *x5)
     const u64 back = (u64)__builtin_return_address(0);
     const u64 *frame = *(const u64 *const *)__builtin_frame_address(0);
     void *p = NULL;
+    const int movie = size >= MOVIE && !watch_only && (u64)self == (u64)(image + OBJECT) && !in_main(back);
+    if (movie && (p = kept_taken(size, align))) return p;
     if (first_least && size >= first_least) p = lend(size, align);
     if (!p) p = real_alloc(self, size, align, flags, w4, x5);
-    if (!p && !watch_only && !(flags & 0x40)) p = lend(size, align);
+    if (movie && p && !lent((u64)p)) keep(p, size);
+    if (!p && !watch_only && !(flags & 0x40)) {
+        p = lend(size, align);
+        for (u64 got; !p && (u64)self == (u64)(image + OBJECT) && (got = kept_let_go(self));) {
+            nx2_log_async("[mp4mem] no room for %u KB: a movie's piece of %u MB goes back to the heap\n", size >> 10, got >> 20);
+            p = real_alloc(self, size, align, flags, w4, x5);
+        }
+    }
     if (p && (!watch_only || size < LARGE)) return p;
     const u32 by = in_main(back), up = frame && !((u64)frame & 7) ? in_main(frame[1]) : 0;
     if (p) {
@@ -197,7 +253,7 @@ static void *alloc(void *self, u64 size, u64 align, u32 flags, u32 w4, void *x5)
         static u32 fails;
         const u32 n = __atomic_add_fetch(&fails, 1, __ATOMIC_RELAXED);
         if (n <= 40 || !(n & (n - 1))) {
-            nx2_log_async("[mp4mem] NO ROOM for %x bytes (align %x, flags %x), by main+%x < main+%x (%u so far)\n", size, align, (u64)flags, (u64)by, (u64)up, (u64)n);
+            nx2_log_async("[mp4mem] NO ROOM for %u KB (align %x, flags %x), by main+%x < main+%x (%u so far)\n", size >> 10, align, (u64)flags, (u64)by, (u64)up, (u64)n);
             said(self, watch_only && (n <= 4 || !(n & (n - 1))));
         }
         if (!watch_only) return p;
@@ -214,7 +270,9 @@ static void *alloc(void *self, u64 size, u64 align, u32 flags, u32 w4, void *x5)
 }
 static u64 give(void *self, void *p) {
     if (watch_only && !((u64)p & 0xFFF)) unnoted(p);
-    return lent((u64)p) ? give_back((u64)p) : real_free(self, p);
+    if (lent((u64)p)) return give_back((u64)p);
+    if (p && !((u64)p & 0xFFF) && kept_back((u64)p)) return 1;
+    return real_free(self, p);
 }
 static u64 ask1(void *self, void *p) { return lent((u64)p) ? lent_size((u64)p) : real_ask1(self, p); }
 static u64 ask2(void *self, void *p) { return lent((u64)p) ? lent_size((u64)p) : real_ask2(self, p); }
