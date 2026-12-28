@@ -47,7 +47,9 @@ typedef struct {
 static void query_memory(memory_info *info) {  // (what the game is told of memory, as nn::os sums it up)
     void (*f)(memory_info *) = real(QUERY_MEMORY, &real_query);
     if (f) f(info);
-    if (info)
+    static u64 said;  // (Unreal asks several times a picture: said when it has moved)
+    const u64 step = info ? info->used >> 23 : 0;
+    if (info && (!nx2_sbmem_watched || __atomic_exchange_n(&said, step, __ATOMIC_RELAXED) != step))
         nx2_log("[peek] nn::os::QueryMemoryInfo: available %u MB, used %u MB, heap %u MB (%u MB of it given out), program %u MB, stacks %u KB, %u threads\n",
                 info->available >> 20, info->used >> 20, info->heap >> 20, info->heap_allocated >> 20, info->program >> 20, info->stacks >> 10,
                 (u64)info->threads);

@@ -1642,6 +1642,8 @@ int nx2_svc(u64 *r, u32 n) {
         }
 #ifdef NX2_LOADER
         if (n == 0x2C && !rc) nx2_mem_big_mapped(r[0], r[1], r[19], r[18]);
+        if (n == 0x2C && !rc) nx2_sbmem_mapped(r[0], r[1], now, r[19], r[18]);
+        if (n == 0x2D && !rc) nx2_sbmem_unmapped(r[0], r[1]);
         // (for lack of memory: out of memory, out of resource, a limit reached, as the kernel says them)
         if (n == 0x2C && (rc == 0xD001 || rc == 0xCE01 || rc == 0x10801 || rc == 0xFA01)) nx2_told_ran_short(rc);
 #endif

@@ -116,6 +116,12 @@ extern u64 nx2_spare_cache_need;  // contiguous bytes set aside by nx2_game_room
 void nx2_spare_claim(void);              // at the start, before the game is opened
 int nx2_spare_code_want(u64 bytes);      // 1: a module of that size (image, bss, thunks) can be put in place there
 void nx2_mp4mem_start(void);             // mp4mem.c: Metroid Prime 4's own allocator, given the spare pages for what its heap has no room for
+void nx2_sbmem_start(void);              // sbmem.c: Stellar Blade's allocator, given the spare pages for its large pieces
+extern int nx2_sbmem_watched;           // <folder>/sbmem says "watch"
+void nx2_sbmem_tick(void);   // (the watcher's thread, about once a second: what the game really uses, in the log)
+void nx2_sbmem_stood(void);  // (... and all there is to say, when the picture stands still)
+void nx2_sbmem_unmapped(u64 at, u64 size);
+void nx2_sbmem_mapped(u64 at, u64 size, u64 now, u64 back, u64 frame);  // (svc.c: pages the game had mapped, and all it has so)
 void nx2_spare_settle(void);             // once the game is opened: what the modules won't take joins the large pieces' memory
 void nx2_spare_tried(void);              // the modules are in place, or the game isn't started: the try is over (its file is taken off the card)
 int nx2_spare_has(const void *p);

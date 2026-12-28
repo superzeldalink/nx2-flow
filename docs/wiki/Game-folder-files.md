@@ -32,6 +32,7 @@ list of tested games, are in [nx2-over-civ7](https://github.com/superzeldalink/n
 | `bounce` | Reads that go straight into the game's memory go through a buffer of the loader's first. A try against a crash; it wasn't the cause. |
 | `blackmenu` | Metroid Prime 4 1.1.0: black in place of the main menu's two movies, which saves about 70 MB of the game's memory for each. An empty file. |
 | `mp4mem` | Metroid Prime 4 1.1.0: `watch` only logs how much memory the game's large pieces take and lends nothing. A number is the smallest piece, in KB, that is put in the spare pages first. Without the file, the spare pages are used only when the game's heap is full. |
+| `sbmem` | Stellar Blade, build 7DD1A600: `off` leaves the game's memory as it is. `watch` also logs what the game really uses, who takes its large pieces, and every half minute where its threads are; the log grows large. Without the file, the loader's spare pages are lent to the game and its textures wait while less than 450 MB are left. |
 | `romtrace` | Logs samples of the reads of the game's files, 25 a second at most, with their results. |
 | `slowread` | For the PC (emulator) only. `<MB per second> <microseconds per read>` makes each read of the game's files as slow as on a console's card. |
 
