@@ -202,6 +202,9 @@ static u64 called(u32 k, u64 a, u64 b, u64 c, u64 d, u64 back, u64 frame) {
         if (shown_last && now - shown_last > shown_longest) shown_longest = now - shown_last;
         if (shown_last) late_said(now - shown_last, n);
         shown_last = now;
+#ifdef NX2_LOADER
+        nx2_bwmem_picture();
+#endif
     }
     if (watched[k].shows && !(n & 255)) {
         static u64 since;
